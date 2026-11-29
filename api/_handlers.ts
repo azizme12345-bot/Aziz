@@ -5,14 +5,14 @@ import os from 'os';
 import path from 'path';
 import { GoogleGenAI, createPartFromUri } from '@google/genai';
 
-export const MODELS = ['gemini-3.1-flash', 'gemini-3.5-flash'] as const;
+export const MODELS = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'] as const;
 export const TTS_MODELS = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'] as const;
 const RETRY_DELAYS_MS = [1000, 2000];
-const RETRYABLE_STATUSES = new Set([503, 429, 500]);
+const RETRYABLE_STATUSES = new Set([503, 429]);
 
 export const URDU_ERRORS = {
   OVERLOADED: 'ابھی سرور پر رش ہے۔ تھوڑی دیر بعد دوبارہ کوشش کریں۔',
-  MODEL_NOT_FOUND: 'یہ AI ماڈل فی الحال دستیاب نہیں۔ براہ کرم ایپ کی سیٹنگ چیک کریں۔',
+  MODEL_NOT_FOUND: 'یہ AI ماڈل فی الحال دستیاب نہیں۔',
   AUTH_ERROR: 'API key درست نہیں ہے یا اس کی اجازت نہیں ہے۔',
   NETWORK_ERROR: 'انٹرنیٹ کنکشن چیک کریں اور دوبارہ کوشش کریں۔',
   UNKNOWN: 'کچھ مسئلہ ہو گیا۔ دوبارہ کوشش کریں۔',
@@ -241,28 +241,55 @@ function mapErrorToFriendlyResponse(err: unknown): {
   httpStatus: number;
   error: string;
   errorCode: string;
+  errorType: string;
 } {
   if (err instanceof MissingApiKeyError) {
-    return { httpStatus: 403, error: URDU_ERRORS.AUTH_ERROR, errorCode: 'AUTH_ERROR' };
+    return {
+      httpStatus: 403,
+      error: URDU_ERRORS.AUTH_ERROR,
+      errorCode: 'AUTH_ERROR',
+      errorType: 'AUTH_ERROR',
+    };
   }
 
   const status = extractStatusCode(err);
   if (status === 503 || status === 429) {
-    return { httpStatus: status, error: URDU_ERRORS.OVERLOADED, errorCode: 'OVERLOADED' };
+    return {
+      httpStatus: status,
+      error: URDU_ERRORS.OVERLOADED,
+      errorCode: 'OVERLOADED',
+      errorType: 'RATE_LIMIT',
+    };
   }
   if (status === 404) {
-    return { httpStatus: 404, error: URDU_ERRORS.MODEL_NOT_FOUND, errorCode: 'MODEL_NOT_FOUND' };
+    return {
+      httpStatus: 404,
+      error: URDU_ERRORS.MODEL_NOT_FOUND,
+      errorCode: 'MODEL_NOT_FOUND',
+      errorType: 'MODEL_NOT_FOUND',
+    };
   }
   if (status === 400 || status === 403) {
-    return { httpStatus: status, error: URDU_ERRORS.AUTH_ERROR, errorCode: 'AUTH_ERROR' };
+    return {
+      httpStatus: status,
+      error: URDU_ERRORS.AUTH_ERROR,
+      errorCode: 'AUTH_ERROR',
+      errorType: 'AUTH_ERROR',
+    };
   }
   if (isNetworkError(err)) {
-    return { httpStatus: 503, error: URDU_ERRORS.NETWORK_ERROR, errorCode: 'NETWORK_ERROR' };
+    return {
+      httpStatus: 503,
+      error: URDU_ERRORS.NETWORK_ERROR,
+      errorCode: 'NETWORK_ERROR',
+      errorType: 'NETWORK_ERROR',
+    };
   }
   return {
     httpStatus: status && status >= 400 && status < 600 ? status : 500,
     error: URDU_ERRORS.UNKNOWN,
     errorCode: 'UNKNOWN',
+    errorType: 'INTERNAL_ERROR',
   };
 }
 
@@ -327,15 +354,13 @@ async function callModelsWithFallback<T>(
     try {
       return await callWithRetry(() => runForModel(model), isAborted, canFallback);
     } catch (err) {
-      if (err instanceof ClientDisconnectedError) {
+      if (err instanceof ClientDisconnectedError || err instanceof MissingApiKeyError) {
         throw err;
       }
+      console.error(`[AZIZ AI] Model "${model}" failed:`, err);
       lastError = err;
-      const status = extractStatusCode(err);
       const hasNextModel = i < models.length - 1;
-      const shouldFallback =
-        status === 404 || (status !== null && RETRYABLE_STATUSES.has(status));
-      if (canFallback() && shouldFallback && hasNextModel) {
+      if (canFallback() && hasNextModel) {
         continue;
       }
       throw err;
@@ -446,7 +471,7 @@ function buildZipAnalysisSystemInstruction(): string {
     '- Never invent a problem or guess code you cannot see. If you are unsure about something or a file was skipped/left out, state clearly that you are unsure.',
     'Language and formatting rules:',
     '- Write the entire report in simple, clear Urdu.',
-    '- Keep all file names, API names, and model names in English (e.g., `src/App.tsx`, `gemini-3.1-flash`).',
+    '- Keep all file names, API names, and model names in English (e.g., `src/App.tsx`, `gemini-4-hydrogen`).',
     '- For every problem found, clearly give: (1) the problem, (2) the file name, (3) why it matters, and (4) how to fix it in simple words. If the fix is small, show only the changed lines in a small code block.',
     'Required report structure (follow these exact 4 sections in order):',
     '1. **خلاصہ (Summary)**: A short summary of what the project does and its overall health (3 to 4 lines).',
@@ -600,15 +625,21 @@ export async function handleUploadVideo(req: ApiRequest, res: ServerResponse): P
       if (!res.writableEnded) res.end();
       return;
     }
+    console.error('[AZIZ AI /api/upload-video error]:', err);
     if (err instanceof Error && err.message === 'VIDEO_TOO_LARGE') {
       sendJson(res, 400, {
         error: 'ویڈیو کا سائز 100 MB سے زیادہ نہیں ہونا چاہیے۔',
         errorCode: 'VIDEO_TOO_LARGE',
+        errorType: 'VIDEO_TOO_LARGE',
       });
       return;
     }
     const mapped = mapErrorToFriendlyResponse(err);
-    sendJson(res, mapped.httpStatus, { error: mapped.error, errorCode: mapped.errorCode });
+    sendJson(res, mapped.httpStatus, {
+      error: mapped.error,
+      errorCode: mapped.errorCode,
+      errorType: mapped.errorType,
+    });
   } finally {
     if (tempFilePath) {
       await fs.promises.unlink(tempFilePath).catch(() => {});
@@ -644,8 +675,13 @@ export async function handleVideoStatus(req: ApiRequest, res: ServerResponse): P
     });
   } catch (err) {
     if (err instanceof ClientDisconnectedError || isAborted()) return;
+    console.error('[AZIZ AI /api/video-status error]:', err);
     const mapped = mapErrorToFriendlyResponse(err);
-    sendJson(res, mapped.httpStatus, { error: mapped.error, errorCode: mapped.errorCode });
+    sendJson(res, mapped.httpStatus, {
+      error: mapped.error,
+      errorCode: mapped.errorCode,
+      errorType: mapped.errorType,
+    });
   }
 }
 
@@ -819,12 +855,21 @@ export async function handleChat(req: ApiRequest, res: ServerResponse): Promise<
       if (!res.writableEnded) res.end();
       return;
     }
+    console.error('[AZIZ AI /api/chat error]:', err);
     const mapped = mapErrorToFriendlyResponse(err);
     if (sseStarted) {
-      sendSseEvent(res, 'error', { error: mapped.error, errorCode: mapped.errorCode });
+      sendSseEvent(res, 'error', {
+        error: mapped.error,
+        errorCode: mapped.errorCode,
+        errorType: mapped.errorType,
+      });
       res.end();
     } else {
-      sendJson(res, mapped.httpStatus, { error: mapped.error, errorCode: mapped.errorCode });
+      sendJson(res, mapped.httpStatus, {
+        error: mapped.error,
+        errorCode: mapped.errorCode,
+        errorType: mapped.errorType,
+      });
     }
   }
 }
@@ -968,12 +1013,21 @@ export async function handleAnalyzeZip(req: ApiRequest, res: ServerResponse): Pr
       if (!res.writableEnded) res.end();
       return;
     }
+    console.error('[AZIZ AI /api/analyze-zip error]:', err);
     const mapped = mapErrorToFriendlyResponse(err);
     if (sseStarted) {
-      sendSseEvent(res, 'error', { error: mapped.error, errorCode: mapped.errorCode });
+      sendSseEvent(res, 'error', {
+        error: mapped.error,
+        errorCode: mapped.errorCode,
+        errorType: mapped.errorType,
+      });
       res.end();
     } else {
-      sendJson(res, mapped.httpStatus, { error: mapped.error, errorCode: mapped.errorCode });
+      sendJson(res, mapped.httpStatus, {
+        error: mapped.error,
+        errorCode: mapped.errorCode,
+        errorType: mapped.errorType,
+      });
     }
   }
 }
@@ -1034,8 +1088,13 @@ export async function handleTranscribe(req: ApiRequest, res: ServerResponse): Pr
     sendJson(res, 200, { text: (response.text || '').trim() });
   } catch (err) {
     if (err instanceof ClientDisconnectedError || isAborted()) return;
+    console.error('[AZIZ AI /api/transcribe error]:', err);
     const mapped = mapErrorToFriendlyResponse(err);
-    sendJson(res, mapped.httpStatus, { error: mapped.error, errorCode: mapped.errorCode });
+    sendJson(res, mapped.httpStatus, {
+      error: mapped.error,
+      errorCode: mapped.errorCode,
+      errorType: mapped.errorType,
+    });
   }
 }
 
@@ -1114,7 +1173,12 @@ export async function handleTts(req: ApiRequest, res: ServerResponse): Promise<v
     });
   } catch (err) {
     if (err instanceof ClientDisconnectedError || isAborted()) return;
+    console.error('[AZIZ AI /api/tts error]:', err);
     const mapped = mapErrorToFriendlyResponse(err);
-    sendJson(res, mapped.httpStatus, { error: mapped.error, errorCode: mapped.errorCode });
+    sendJson(res, mapped.httpStatus, {
+      error: mapped.error,
+      errorCode: mapped.errorCode,
+      errorType: mapped.errorType,
+    });
   }
 }

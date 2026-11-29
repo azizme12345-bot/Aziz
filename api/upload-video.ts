@@ -1,5 +1,5 @@
 import type { ServerResponse } from 'http';
-import { type ApiRequest, handleUploadVideo } from './_handlers';
+import { type ApiRequest, handleUploadVideo } from './_handlers.js';
 
 export const config = {
   api: {

@@ -71,14 +71,55 @@ const ALLOWED_VIDEO_MIMES = new Set(['video/mp4', 'video/quicktime', 'video/webm
 
 const KNOWN_URDU_ERRORS = new Set<string>(Object.values(FRIENDLY_ERRORS));
 
+interface ApiErrorPayload {
+  error?: string;
+  errorCode?: string;
+  errorType?: string;
+}
+
+async function safeReadJson<T>(res: Response): Promise<T | null> {
+  try {
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    const raw = await res.text();
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (!contentType.includes('json') && !trimmed.startsWith('{') && !trimmed.startsWith('[')) {
+      return null;
+    }
+    return JSON.parse(trimmed) as T;
+  } catch {
+    return null;
+  }
+}
+
+function mapErrorTypeToUrdu(codeOrType?: string): string | null {
+  if (!codeOrType) return null;
+  if (codeOrType === 'RATE_LIMIT' || codeOrType === 'OVERLOADED') {
+    return FRIENDLY_ERRORS.OVERLOADED;
+  }
+  if (codeOrType === 'MODEL_NOT_FOUND') {
+    return FRIENDLY_ERRORS.MODEL_NOT_FOUND;
+  }
+  if (codeOrType === 'AUTH_ERROR') {
+    return FRIENDLY_ERRORS.AUTH_ERROR;
+  }
+  if (codeOrType === 'NETWORK_ERROR') {
+    return FRIENDLY_ERRORS.NETWORK_ERROR;
+  }
+  if (codeOrType === 'INTERNAL_ERROR' || codeOrType === 'UNKNOWN') {
+    return FRIENDLY_ERRORS.UNKNOWN;
+  }
+  return null;
+}
+
 function resolveClientErrorMessage(
   res?: Response | null,
-  data?: { error?: string; errorCode?: string } | null,
+  data?: ApiErrorPayload | null,
   err?: unknown
 ): string {
-  if (data?.errorCode && data.errorCode in FRIENDLY_ERRORS) {
-    return FRIENDLY_ERRORS[data.errorCode as keyof typeof FRIENDLY_ERRORS];
-  }
+  const fromType = mapErrorTypeToUrdu(data?.errorType) || mapErrorTypeToUrdu(data?.errorCode);
+  if (fromType) return fromType;
+
   if (data?.error && KNOWN_URDU_ERRORS.has(data.error)) {
     return data.error;
   }
@@ -398,6 +439,13 @@ export default function App() {
       URL.revokeObjectURL(audioUrlRef.current);
       audioUrlRef.current = null;
     }
+    try {
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+    } catch {
+      // Ignore speechSynthesis cancel errors
+    }
     setSpeakingMsgId(null);
   }, []);
 
@@ -538,15 +586,34 @@ export default function App() {
       botId: string,
       signal: AbortSignal
     ) => {
-      const contentType = res.headers.get('content-type') || '';
-      if (!res.ok || contentType.includes('application/json')) {
-        const data = (await res.json().catch(() => null)) as {
+      if (!res.ok) {
+        const data = await safeReadJson<ApiErrorPayload>(res);
+        const friendlyErr = resolveClientErrorMessage(res, data, null);
+        updateActiveMessages(
+          targetView,
+          targetId,
+          (msgs) =>
+            msgs.map((m) =>
+              m.id === botId
+                ? { ...m, text: friendlyErr, done: true, isError: true, statusNote: undefined }
+                : m
+            ),
+          true
+        );
+        setBusy(false);
+        return;
+      }
+
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      if (contentType.includes('application/json')) {
+        const data = await safeReadJson<{
           text?: string;
           error?: string;
           errorCode?: string;
-        } | null;
+          errorType?: string;
+        }>(res);
 
-        if (res.ok && data?.text?.trim()) {
+        if (data?.text?.trim()) {
           incrementUsage();
           setMessagesLeft(getMessagesLeft());
           updateActiveMessages(
@@ -1047,7 +1114,31 @@ export default function App() {
             signal: controller.signal,
           });
 
-          const uploadData = (await uploadRes.json().catch(() => null)) as {
+          if (!uploadRes.ok) {
+            const uploadErrData = await safeReadJson<ApiErrorPayload>(uploadRes);
+            const friendlyErr =
+              uploadErrData?.errorCode === 'VIDEO_TOO_LARGE' && uploadErrData.error
+                ? uploadErrData.error
+                : resolveClientErrorMessage(uploadRes, uploadErrData, null);
+            updateActiveMessages(
+              targetView,
+              targetId,
+              (msgs) =>
+                msgs.map((m) =>
+                  m.id === botId
+                    ? { ...m, text: friendlyErr, done: true, isError: true, statusNote: undefined }
+                    : m
+                ),
+              true
+            );
+            setBusy(false);
+            if (chatAbortRef.current === controller) {
+              chatAbortRef.current = null;
+            }
+            return;
+          }
+
+          const uploadData = await safeReadJson<{
             name?: string;
             uri?: string;
             mimeType?: string;
@@ -1055,13 +1146,11 @@ export default function App() {
             expirationTime?: string;
             error?: string;
             errorCode?: string;
-          } | null;
+            errorType?: string;
+          }>(uploadRes);
 
-          if (!uploadRes.ok || !uploadData || !uploadData.name || !uploadData.uri) {
-            const friendlyErr =
-              uploadData?.errorCode === 'VIDEO_TOO_LARGE' && uploadData.error
-                ? uploadData.error
-                : resolveClientErrorMessage(uploadRes, uploadData, null);
+          if (!uploadData || !uploadData.name || !uploadData.uri) {
+            const friendlyErr = resolveClientErrorMessage(uploadRes, uploadData, null);
             updateActiveMessages(
               targetView,
               targetId,
@@ -1120,17 +1209,45 @@ export default function App() {
                 body: JSON.stringify({ name: item.geminiFileName }),
               });
 
-              const statusData = (await statusRes.json().catch(() => null)) as {
+              if (!statusRes.ok) {
+                const statusErrData = await safeReadJson<ApiErrorPayload>(statusRes);
+                const friendlyErr = resolveClientErrorMessage(statusRes, statusErrData, null);
+                updateActiveMessages(
+                  targetView,
+                  targetId,
+                  (msgs) =>
+                    msgs.map((m) =>
+                      m.id === botId
+                        ? {
+                            ...m,
+                            text: friendlyErr,
+                            done: true,
+                            isError: true,
+                            statusNote: undefined,
+                          }
+                        : m
+                    ),
+                  true
+                );
+                setBusy(false);
+                if (chatAbortRef.current === controller) {
+                  chatAbortRef.current = null;
+                }
+                return;
+              }
+
+              const statusData = await safeReadJson<{
                 uri?: string;
                 mimeType?: string;
                 state?: string;
                 expirationTime?: string;
                 error?: string;
                 errorCode?: string;
-              } | null;
+                errorType?: string;
+              }>(statusRes);
 
-              if (!statusRes.ok || !statusData) {
-                const friendlyErr = resolveClientErrorMessage(statusRes, statusData, null);
+              if (!statusData) {
+                const friendlyErr = resolveClientErrorMessage(statusRes, null, null);
                 updateActiveMessages(
                   targetView,
                   targetId,
@@ -1357,6 +1474,45 @@ export default function App() {
     }
   };
 
+  const speakWithBrowserFallback = useCallback(
+    (rawText: string, myGen: number): boolean => {
+      try {
+        if (
+          typeof window === 'undefined' ||
+          !('speechSynthesis' in window) ||
+          typeof SpeechSynthesisUtterance === 'undefined'
+        ) {
+          return false;
+        }
+        const cleanText = rawText
+          .replace(/```[\s\S]*?```/g, (block) => block.replace(/```[^\n]*\n?|```/g, ' '))
+          .replace(/[*_`#>-]/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (!cleanText) return false;
+
+        window.speechSynthesis.cancel();
+        const utter = new SpeechSynthesisUtterance(cleanText);
+        utter.lang = dirOf(cleanText) === 'rtl' ? 'ur-PK' : 'en-US';
+        utter.onend = () => {
+          if (ttsGenRef.current === myGen) {
+            setSpeakingMsgId(null);
+          }
+        };
+        utter.onerror = () => {
+          if (ttsGenRef.current === myGen) {
+            setSpeakingMsgId(null);
+          }
+        };
+        window.speechSynthesis.speak(utter);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    []
+  );
+
   const handleListen = async (m: ChatMessage) => {
     if (speakingMsgId === m.id) {
       stopAudio();
@@ -1370,6 +1526,17 @@ export default function App() {
     const controller = new AbortController();
     ttsAbortRef.current = controller;
 
+    const failOrFallback = (res?: Response | null, data?: ApiErrorPayload | null, err?: unknown) => {
+      if (ttsGenRef.current !== myGen) return;
+      if (speakWithBrowserFallback(m.text, myGen)) {
+        return;
+      }
+      stopAudio();
+      const friendlyErr = resolveClientErrorMessage(res, data, err);
+      toast(friendlyErr);
+      appendErrorToChat(friendlyErr);
+    };
+
     try {
       const res = await fetch('/api/tts', {
         method: 'POST',
@@ -1378,20 +1545,26 @@ export default function App() {
         body: JSON.stringify({ text: m.text }),
       });
 
-      const data = (await res.json().catch(() => null)) as {
+      if (ttsGenRef.current !== myGen) return;
+
+      if (!res.ok) {
+        const errData = await safeReadJson<ApiErrorPayload>(res);
+        failOrFallback(res, errData, null);
+        return;
+      }
+
+      const data = await safeReadJson<{
         audioBase64?: string;
         mimeType?: string;
         error?: string;
         errorCode?: string;
-      } | null;
+        errorType?: string;
+      }>(res);
 
       if (ttsGenRef.current !== myGen) return;
 
-      if (!res.ok || !data || data.error || !data.audioBase64) {
-        stopAudio();
-        const friendlyErr = resolveClientErrorMessage(res, data, null);
-        toast(friendlyErr);
-        appendErrorToChat(friendlyErr);
+      if (!data || data.error || !data.audioBase64) {
+        failOrFallback(res, data, null);
         return;
       }
 
@@ -1411,21 +1584,19 @@ export default function App() {
       };
       audio.onerror = () => {
         if (ttsGenRef.current === myGen) {
-          stopAudio();
-          toast(FRIENDLY_ERRORS.UNKNOWN);
-          appendErrorToChat(FRIENDLY_ERRORS.UNKNOWN);
+          if (audioUrlRef.current) {
+            URL.revokeObjectURL(audioUrlRef.current);
+            audioUrlRef.current = null;
+          }
+          audioElRef.current = null;
+          failOrFallback(null, null, null);
         }
       };
 
       await audio.play();
     } catch (err) {
       if ((err as Error)?.name === 'AbortError') return;
-      if (ttsGenRef.current === myGen) {
-        stopAudio();
-        const friendlyErr = resolveClientErrorMessage(null, null, err);
-        toast(friendlyErr);
-        appendErrorToChat(friendlyErr);
-      }
+      failOrFallback(null, null, err);
     }
   };
 
@@ -1497,13 +1668,22 @@ export default function App() {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ audioBase64: base64, mimeType }),
           });
-          const data = (await res.json().catch(() => null)) as {
+          if (!res.ok) {
+            const errData = await safeReadJson<ApiErrorPayload>(res);
+            const friendlyErr = resolveClientErrorMessage(res, errData, null);
+            toast(friendlyErr);
+            appendErrorToChat(friendlyErr);
+            return;
+          }
+
+          const data = await safeReadJson<{
             text?: string;
             error?: string;
             errorCode?: string;
-          } | null;
+            errorType?: string;
+          }>(res);
 
-          if (!res.ok || !data || data.error) {
+          if (!data || data.error) {
             const friendlyErr = resolveClientErrorMessage(res, data, null);
             toast(friendlyErr);
             appendErrorToChat(friendlyErr);
