@@ -1,0 +1,6 @@
+{
+  "name": "AZIZ AI",
+  "description": "AZIZ AI assistant web app powered by Gemini.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,603 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#ffffff">
+<title>AZIZ AI</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Noto+Nastaliq+Urdu:wght@400;500&display=swap" rel="stylesheet">
+<style>
+:root{
+  --ink:#202123; --muted:#6e6e80; --faint:#9b9baa; --paper:#ffffff; --mist:#f7f7f8; --soft:#efeff1;
+  --hover:#e5e5e8; --line:#e5e5ea; --field:#d6d6dc; --user:#f1f1f3; --accent:#10a37f; --text2:#353740;
+  --top:rgba(255,255,255,.92); --toast:#202123; --toastInk:#ffffff; --avbg:#d7efe8; --avfg:#0b6e56;
+  --ease:cubic-bezier(.2,.8,.2,1);
+  box-sizing:border-box; color-scheme:light;
+  padding-top:env(safe-area-inset-top,0px); padding-bottom:env(safe-area-inset-bottom,0px);
+}
+:root[data-theme="dark"]{
+  --ink:#ececf1; --muted:#a3a3ae; --faint:#6f6f7b; --paper:#1f1f23; --mist:#2a2a30; --soft:#34343b;
+  --hover:#3b3b43; --line:#3a3a42; --field:#4a4a53; --user:#303036; --text2:#d6d6dd;
+  --top:rgba(31,31,35,.92); --toast:#ececf1; --toastInk:#202123; --avbg:#16453a; --avfg:#9de6cf;
+  color-scheme:dark;
+}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:var(--paper);color:var(--ink);font-family:Inter,-apple-system,"Segoe UI",system-ui,sans-serif;overflow:hidden;-webkit-font-smoothing:antialiased}
+button,textarea,input,select{font:inherit;color:inherit;border:0;background:none;cursor:pointer}
+input,textarea{cursor:text}
+button:focus-visible,textarea:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+
+.app{height:100%;display:flex;position:relative}
+.side{width:260px;flex:0 0 260px;background:var(--mist);display:flex;flex-direction:column;padding:12px;transition:margin .35s var(--ease)}
+.app.collapsed .side{margin-left:-260px}
+.side-head{display:flex;align-items:center;justify-content:space-between;padding:4px 6px 12px}
+.brand{display:flex;align-items:center;gap:10px;font-weight:600;font-size:16px}
+.mark{width:28px;height:28px;border-radius:9px;background:var(--ink);color:var(--paper);display:grid;place-items:center;font-weight:600;font-size:14px;flex:none}
+.ibtn{width:36px;height:36px;border-radius:10px;display:grid;place-items:center;color:var(--muted);flex:none;transition:background .2s,transform .15s}
+.ibtn:hover{background:var(--hover)}
+.ibtn:active{transform:scale(.92)}
+.ibtn svg{width:19px;height:19px}
+.newchat{display:flex;align-items:center;gap:10px;height:42px;padding:0 12px;border-radius:12px;border:1px solid var(--line);background:var(--paper);font-size:14px;font-weight:500;transition:background .2s,transform .15s}
+.newchat:hover{background:var(--soft)}
+.newchat:active{transform:scale(.98)}
+.newchat svg{width:17px;height:17px}
+.nav{display:grid;gap:2px;margin-top:12px}
+.navbtn{display:block;width:100%;height:38px;padding:0 10px;border-radius:10px;font-size:14px;text-align:left;color:var(--text2);transition:background .2s}
+.navbtn:hover{background:var(--hover)}
+.navbtn.active{background:var(--hover);font-weight:500}
+.hist-wrap{flex:1;min-height:0;overflow:auto;margin-top:18px;display:grid;align-content:start;gap:2px}
+.hist-empty{font-size:13px;color:var(--faint);padding:6px 10px;margin:0}
+.hist{height:36px;padding:0 10px;border-radius:9px;font-size:13px;color:var(--text2);text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;transition:background .2s;animation:appear .4s var(--ease) both}
+.hist:hover{background:var(--hover)}
+.side-foot{border-top:1px solid var(--line);padding-top:8px;margin-top:8px}
+.me{display:flex;align-items:center;gap:10px;padding:8px 6px}
+.me strong{font-size:13px;font-weight:500;display:block}
+.me small{display:block;color:var(--muted);font-size:11px}
+.avatar{width:30px;height:30px;border-radius:50%;background:var(--avbg);color:var(--avfg);display:grid;place-items:center;font-weight:600;font-size:12px;flex:none}
+
+.main{flex:1;min-width:0;display:flex;flex-direction:column;position:relative}
+.top{height:56px;flex:none;display:flex;align-items:center;gap:6px;padding:0 12px;background:var(--top);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);border-bottom:1px solid var(--line);z-index:2}
+.top-title{font-size:14px;font-weight:500;color:var(--text2);margin-left:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.top .share{margin-left:auto}
+.scroll{flex:1;min-height:0;overflow-y:auto}
+.thread{max-width:760px;margin:0 auto;padding:24px 20px 12px}
+.welcome{text-align:center;margin:14vh auto 0;animation:rise .8s var(--ease) both}
+.welcome .mark{width:52px;height:52px;border-radius:16px;font-size:22px;margin:0 auto 18px}
+.welcome h1{font-size:28px;font-weight:600;letter-spacing:-.5px;margin:0 0 8px}
+.welcome p{color:var(--muted);font-size:15px;margin:0}
+.msgs{display:flex;flex-direction:column;gap:24px}
+.msg{display:flex;animation:appear .45s var(--ease) both}
+.msg.user{justify-content:flex-end}
+.bubble{max-width:82%;background:var(--user);border-radius:20px;padding:11px 16px;font-size:15px;line-height:1.65;white-space:pre-wrap;overflow-wrap:anywhere}
+.bubble[dir=rtl]{text-align:right;font-family:"Noto Nastaliq Urdu","Noto Naskh Arabic",serif;font-size:17px;line-height:2.1}
+.bot{gap:14px;align-items:flex-start}
+.bot .mark{width:28px;height:28px;font-size:12px;margin-top:2px;background:var(--accent);color:#fff}
+.bot .body{flex:1;min-width:0}
+.text{font-size:15px;line-height:1.75;white-space:pre-wrap;overflow-wrap:anywhere;padding-top:3px}
+.text[dir=rtl]{text-align:right;font-family:"Noto Nastaliq Urdu","Noto Naskh Arabic",serif;font-size:17px;line-height:2.2}
+.dots{display:flex;gap:5px;padding:9px 0}
+.dots i{width:7px;height:7px;border-radius:50%;background:var(--faint);animation:bob 1.2s infinite ease-in-out}
+.dots i:nth-child(2){animation-delay:.15s}
+.dots i:nth-child(3){animation-delay:.3s}
+.caret{display:inline-block;width:2px;height:1.05em;background:var(--ink);margin-left:3px;vertical-align:-2px;animation:blink 1s steps(2,start) infinite}
+.acts{display:flex;gap:2px;margin-top:6px;opacity:0;transition:opacity .35s}
+.acts.show{opacity:1}
+.act{height:30px;padding:0 9px;border-radius:8px;display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);transition:background .2s,color .2s}
+.act:hover{background:var(--soft)}
+.act svg{width:15px;height:15px}
+.act.on{color:var(--accent)}
+.wave{display:none;gap:2px;align-items:center;height:12px}
+.act.on .wave{display:inline-flex}
+.wave i{width:2px;height:100%;background:currentColor;border-radius:2px;animation:wave .8s infinite ease-in-out}
+.wave i:nth-child(2){animation-delay:.12s}
+.wave i:nth-child(3){animation-delay:.24s}
+.wave i:nth-child(4){animation-delay:.36s}
+@media (hover:none){.acts{opacity:1}}
+
+.dock{flex:none;padding:6px 16px 12px;background:var(--paper)}
+.box{max-width:760px;margin:0 auto;display:flex;align-items:flex-end;gap:4px;background:var(--paper);border:1px solid var(--field);border-radius:26px;padding:7px;box-shadow:0 2px 10px rgba(0,0,0,.05);transition:border-color .25s,box-shadow .25s}
+.box:focus-within{border-color:var(--faint);box-shadow:0 6px 22px rgba(0,0,0,.08)}
+.box textarea{flex:1;min-width:0;resize:none;outline:0;background:transparent;font-size:15px;line-height:1.5;min-height:36px;max-height:160px;padding:8px}
+.box textarea::placeholder{color:var(--faint)}
+.tbtn{width:36px;height:36px;flex:none;border-radius:50%;display:grid;place-items:center;color:var(--muted);transition:background .2s,transform .15s,color .2s}
+.tbtn:hover{background:var(--soft)}
+.tbtn:active{transform:scale(.9)}
+.tbtn svg{width:19px;height:19px}
+.tbtn.rec{color:#d93025;background:#fdecea;animation:ring 1.2s infinite}
+.send{width:36px;height:36px;flex:none;border-radius:50%;background:var(--ink);color:var(--paper);display:grid;place-items:center;transition:transform .15s,opacity .2s}
+.send:hover{opacity:.85}
+.send:active{transform:scale(.9)}
+.send:disabled{opacity:.3;cursor:default}
+.send svg{width:17px;height:17px}
+.note{text-align:center;font-size:11.5px;color:var(--faint);margin:8px 0 0}
+
+.page{display:none;max-width:680px;margin:0 auto;padding:40px 20px}
+.page.show{display:block;animation:rise .5s var(--ease) both}
+.page h1{font-size:24px;font-weight:600;letter-spacing:-.3px;margin:0 0 6px}
+.page p{color:var(--muted);font-size:15px;line-height:1.6;margin:0}
+.panel{margin-top:22px;border:1px solid var(--line);border-radius:16px;padding:6px 18px 18px}
+.panel > p{margin:14px 0 0}
+.pform{display:flex;gap:8px;margin-top:14px}
+.pform input{flex:1;min-width:0;height:40px;border:1px solid var(--line);border-radius:10px;padding:0 12px;background:var(--paper);outline:0}
+.pform input:focus{border-color:var(--faint)}
+.plist{display:grid;gap:8px;margin-top:14px}
+.prow{display:flex;align-items:center;gap:6px;border:1px solid var(--line);border-radius:12px;padding:0 4px 0 6px}
+.pname{flex:1;min-width:0;height:42px;padding:0 8px;text-align:left;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pname:hover{color:var(--accent)}
+.btn{height:40px;padding:0 16px;border-radius:10px;background:var(--ink);color:var(--paper);font-size:13px;font-weight:500;transition:opacity .2s,transform .15s;white-space:nowrap}
+.btn:hover{opacity:.85}
+.btn:active{transform:scale(.97)}
+.btn.ghost{background:transparent;color:var(--ink);border:1px solid var(--line)}
+.row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 0;border-bottom:1px solid var(--line);font-size:14px}
+.row:last-child{border-bottom:0}
+.sel{height:36px;padding:0 10px;border-radius:9px;border:1px solid var(--line);background:var(--paper)}
+.small{font-size:12px;color:var(--muted)}
+.toast{position:fixed;left:50%;bottom:calc(96px + env(safe-area-inset-bottom,0px));transform:translate(-50%,10px);background:var(--toast);color:var(--toastInk);font-size:13px;padding:10px 16px;border-radius:12px;opacity:0;pointer-events:none;transition:opacity .25s,transform .3s var(--ease);white-space:nowrap;z-index:50;max-width:90vw;overflow:hidden;text-overflow:ellipsis}
+.toast.show{opacity:1;transform:translate(-50%,0)}
+.scrim{display:none}
+
+@keyframes rise{from{opacity:0;transform:translateY(12px)}to{opacity:1;transform:none}}
+@keyframes appear{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+@keyframes fade{from{opacity:0}to{opacity:1}}
+@keyframes bob{0%,80%,100%{transform:translateY(0);opacity:.35}40%{transform:translateY(-5px);opacity:1}}
+@keyframes blink{to{visibility:hidden}}
+@keyframes wave{0%,100%{transform:scaleY(.35)}50%{transform:scaleY(1)}}
+@keyframes ring{0%{box-shadow:0 0 0 0 rgba(217,48,37,.3)}100%{box-shadow:0 0 0 10px rgba(217,48,37,0)}}
+
+@media (max-width:800px){
+  .side{position:absolute;top:0;bottom:0;left:0;z-index:30;width:280px;max-width:84vw;margin-left:0;transform:translateX(-104%);transition:transform .35s var(--ease)}
+  .app.collapsed .side{margin-left:0}
+  .side.open{transform:none;box-shadow:12px 0 40px rgba(0,0,0,.12)}
+  .scrim.show{display:block;position:absolute;inset:0;background:rgba(0,0,0,.18);z-index:20;animation:fade .3s}
+  .thread{padding:18px 14px 10px}
+  .welcome{margin-top:10vh}
+  .bubble{max-width:88%}
+}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<div class="app" id="app">
+  <aside class="side" id="side">
+    <div class="side-head">
+      <div class="brand"><span class="mark">A</span>AZIZ AI</div>
+      <button class="ibtn" id="closeSide" aria-label="Close sidebar" data-icon="x"></button>
+    </div>
+    <button class="newchat" id="newChat"><span data-icon="plus"></span>New chat</button>
+    <nav class="nav">
+      <button class="navbtn active" data-nav="home">Home</button>
+      <button class="navbtn" data-nav="projects">Projects</button>
+      <button class="navbtn" data-nav="images">Image analysis</button>
+      <button class="navbtn" data-nav="video">Video analysis</button>
+      <button class="navbtn" data-nav="coding">AI coding</button>
+      <button class="navbtn" data-nav="explore">Explore AI</button>
+    </nav>
+    <div class="hist-wrap" id="hist"><p class="hist-empty">Your chats will appear here.</p></div>
+    <div class="side-foot">
+      <nav class="nav" style="margin-top:0">
+        <button class="navbtn" data-nav="settings">Settings</button>
+        <button class="navbtn" data-nav="help">Help and support</button>
+      </nav>
+      <div class="me"><div class="avatar">A</div><div><strong>AZIZ User</strong><small>Personal account</small></div></div>
+    </div>
+  </aside>
+  <div class="scrim" id="scrim"></div>
+
+  <main class="main">
+    <header class="top">
+      <button class="ibtn" id="menu" aria-label="Toggle sidebar" data-icon="menu"></button>
+      <div class="top-title" id="title">New chat</div>
+      <button class="ibtn share" id="share" aria-label="Share" data-icon="share"></button>
+    </header>
+
+    <div class="scroll" id="scroll">
+      <section class="thread" id="thread">
+        <div class="welcome" id="welcome">
+          <div class="mark">A</div>
+          <h1>How can I help you today?</h1>
+          <p>Ask a question, explore an idea, or create something new.</p>
+        </div>
+        <div class="msgs" id="msgs"></div>
+      </section>
+      <section class="page" id="page">
+        <h1 id="pageTitle"></h1>
+        <p id="pageDesc"></p>
+        <div class="panel" id="pageBody"></div>
+      </section>
+    </div>
+
+    <div class="dock" id="dock">
+      <div class="box">
+        <button class="tbtn" id="attach" aria-label="Attach file" data-icon="plus"></button>
+        <textarea id="input" rows="1" placeholder="Message AZIZ AI" aria-label="Message"></textarea>
+        <button class="tbtn" id="mic" aria-label="Voice input" data-icon="mic"></button>
+        <button class="send" id="send" aria-label="Send message" data-icon="up"></button>
+      </div>
+      <p class="note" id="note"></p>
+    </div>
+  </main>
+  <div class="toast" id="toast"></div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const app = $('app'), input = $('input'), msgsEl = $('msgs'), scroll = $('scroll');
+const RTL = /[\u0600-\u06FF]/;
+const desktop = matchMedia('(hover:hover) and (pointer:fine)');
+const narrow = () => matchMedia('(max-width:800px)').matches;
+const DAILY_LIMIT = 20;
+const LANGS = [['auto', 'Auto (same as my message)'], ['ur', 'Urdu'], ['hi', 'Hindi'], ['en', 'English'], ['zh', 'Chinese']];
+
+const kv = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
+};
+const uid = () => Math.random().toString(36).slice(2, 10);
+
+const ICONS = {
+  menu: '<path d="M4 6h16M4 12h16M4 18h16"/>',
+  x: '<path d="M18 6 6 18M6 6l12 12"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  up: '<path d="M12 19V5M5 12l7-7 7 7"/>',
+  mic: '<rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/>',
+  copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/>',
+  speak: '<path d="M11 5 6 9H2v6h4l5 4V5z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M19 5a9 9 0 0 1 0 14"/>',
+  share: '<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.7 10.7 6.6-4.4M8.7 13.3l6.6 4.4"/>'
+};
+const svg = (n) => '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + ICONS[n] + '</svg>';
+document.querySelectorAll('[data-icon]').forEach((el) => { el.innerHTML = svg(el.dataset.icon); });
+
+const PAGES = {
+  images: ['Image analysis', 'Upload an image and ask AZIZ to explain, describe, or analyze it.'],
+  video: ['Video analysis', 'Choose a video and ask AZIZ to summarize or analyze its content.'],
+  coding: ['AI coding', 'Ask AZIZ to write code, explain code, or help find and fix errors.'],
+  explore: ['Explore AI', 'Discover ways to use AZIZ for learning, writing, research, creativity, and coding.'],
+  help: ['Help and support', 'Find help and learn how to use AZIZ.']
+};
+const REPLY_EN = 'This is a design preview, so this reply is sample text. Once the AI is connected, the answer will come from the model and appear word by word, just like this.\n\nReplies keep clean spacing, and lists, headings and code will look neat too.';
+const REPLY_UR = 'یہ ڈیزائن کی ایک جھلک ہے، اس لیے یہ جواب نمونے کا ہے۔ اصل AI جڑنے کے بعد جواب یہیں لفظ لفظ ظاہر ہوگا۔\n\nاردو متن خود بخود دائیں سے بائیں لکھا جائے گا۔';
+
+let prefs = kv.get('aziz-prefs', { lang: 'auto', theme: 'light' });
+let projects = kv.get('aziz-projects', []);
+let homeMsgs = [];
+let activeMsgs = homeMsgs;
+let view = 'home', arg = null;
+let busy = false, stream = null, micTimer = null;
+document.documentElement.dataset.theme = prefs.theme;
+
+function toast(msg) {
+  const t = $('toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  clearTimeout(t._h);
+  t._h = setTimeout(() => t.classList.remove('show'), 2200);
+}
+const down = () => { scroll.scrollTop = scroll.scrollHeight; };
+const dirOf = (text) => (RTL.test(text) ? 'rtl' : 'ltr');
+const projectById = (id) => projects.find((p) => p.id === id);
+function grow() { input.style.height = 'auto'; input.style.height = Math.min(input.scrollHeight, 160) + 'px'; }
+
+function usage() {
+  const u = kv.get('aziz-usage', {});
+  const today = new Date().toDateString();
+  return u.day === today ? u : { day: today, n: 0 };
+}
+const left = () => Math.max(0, DAILY_LIMIT - usage().n);
+function countOne() { const u = usage(); u.n += 1; kv.set('aziz-usage', u); }
+
+function updateSend() {
+  const n = left();
+  $('send').disabled = busy || n <= 0;
+  $('note').textContent = n > 0
+    ? 'Messages left today: ' + n + ' · Enter to send · Shift + Enter for a new line'
+    : 'Daily limit reached. Please try again tomorrow.';
+}
+
+function appendRow(m, live) {
+  const row = document.createElement('div');
+  if (m.role === 'user') {
+    row.className = 'msg user';
+    const b = document.createElement('div');
+    b.className = 'bubble';
+    b.dir = dirOf(m.text);
+    b.textContent = m.text;
+    row.append(b);
+  } else {
+    row.className = 'msg bot';
+    row.innerHTML = '<div class="mark">A</div><div class="body">' +
+      (live ? '<div class="dots"><i></i><i></i><i></i></div>' : '') +
+      '<div class="text"></div><div class="acts"></div></div>';
+    const body = row.querySelector('.text');
+    body.textContent = m.text;
+    body.dir = dirOf(m.text);
+    if (m.done) showActs(row.querySelector('.acts'), m);
+  }
+  msgsEl.append(row);
+  down();
+  return row;
+}
+
+function showActs(acts, m) {
+  acts.innerHTML = '<button class="act" data-a="copy">' + svg('copy') + 'Copy</button>' +
+    '<button class="act" data-a="speak">' + svg('speak') + 'Listen<span class="wave"><i></i><i></i><i></i><i></i></span></button>';
+  acts.classList.add('show');
+  acts.onclick = (e) => {
+    const b = e.target.closest('.act');
+    if (!b) return;
+    if (b.dataset.a === 'copy') {
+      if (navigator.clipboard) navigator.clipboard.writeText(m.text).then(() => toast('Copied')).catch(() => toast('Copy is not available'));
+      else toast('Copy is not available');
+    } else {
+      const on = !b.classList.contains('on');
+      b.classList.toggle('on', on);
+      clearTimeout(b._h);
+      if (on) {
+        b._h = setTimeout(() => b.classList.remove('on'), 3000);
+        toast('Audio comes after the API is connected');
+      }
+    }
+  };
+}
+
+function streamReply(bot, row, text, finish) {
+  const dots = row.querySelector('.dots'), body = row.querySelector('.text'), acts = row.querySelector('.acts');
+  const words = text.match(/\S+\s*/g) || [];
+  const tn = document.createTextNode('');
+  const caret = document.createElement('span');
+  caret.className = 'caret';
+  const s = { bot, timers: [], finish };
+  stream = s;
+  let i = 0;
+  s.timers.push(setTimeout(() => {
+    dots.remove();
+    body.dir = dirOf(text);
+    body.append(tn, caret);
+    const iv = setInterval(() => {
+      tn.data += words[i];
+      bot.text += words[i];
+      i++;
+      down();
+      if (i >= words.length) {
+        clearInterval(iv);
+        caret.remove();
+        bot.done = true;
+        stream = null;
+        showActs(acts, bot);
+        finish();
+      }
+    }, 38);
+    s.timers.push(iv);
+  }, 900));
+}
+
+function stopStreams() {
+  if (!stream) return;
+  const s = stream;
+  stream = null;
+  s.timers.forEach((t) => { clearTimeout(t); clearInterval(t); });
+  s.bot.done = true;
+  s.finish();
+}
+
+function renderThread() {
+  msgsEl.innerHTML = '';
+  $('welcome').style.display = activeMsgs.length ? 'none' : '';
+  activeMsgs.forEach((m) => appendRow(m, false));
+}
+
+function addHist(text) {
+  const h = $('hist');
+  const empty = h.querySelector('.hist-empty');
+  if (empty) empty.remove();
+  const b = document.createElement('button');
+  b.className = 'hist';
+  b.textContent = text.slice(0, 40);
+  b.title = text;
+  h.prepend(b);
+}
+
+function send() {
+  if (busy) return;
+  const text = input.value.trim();
+  if (!text) { toast('Write a message first'); return; }
+  if (left() <= 0) { updateSend(); return; }
+  if (view !== 'home' && view !== 'project') setView('home');
+  countOne();
+  const msgs = activeMsgs;
+  const u = { role: 'user', text };
+  msgs.push(u);
+  $('welcome').style.display = 'none';
+  appendRow(u, false);
+  if (view === 'home' && msgs.length === 1) addHist(text);
+  input.value = '';
+  grow();
+  const bot = { role: 'bot', text: '', done: false };
+  msgs.push(bot);
+  busy = true;
+  updateSend();
+  streamReply(bot, appendRow(bot, true), RTL.test(text) ? REPLY_UR : REPLY_EN, () => {
+    busy = false;
+    kv.set('aziz-projects', projects);
+    updateSend();
+  });
+}
+
+function setView(v, a = null) {
+  stopStreams();
+  view = v;
+  arg = a;
+  const chat = v === 'home' || v === 'project';
+  $('thread').style.display = chat ? '' : 'none';
+  $('dock').style.display = chat ? '' : 'none';
+  $('page').classList.toggle('show', !chat);
+  if (chat) {
+    const proj = v === 'project' ? projectById(a) : null;
+    if (v === 'project' && !proj) { setView('projects'); return; }
+    activeMsgs = proj ? proj.msgs : homeMsgs;
+    $('title').textContent = proj ? proj.name : 'New chat';
+    renderThread();
+    down();
+  } else {
+    $('title').textContent = v === 'page' ? PAGES[a][0] : (v === 'projects' ? 'Projects' : 'Settings');
+    renderPage(v, a);
+    scroll.scrollTop = 0;
+  }
+  const nav = v === 'project' ? 'projects' : (v === 'page' ? a : v);
+  document.querySelectorAll('[data-nav]').forEach((b) => b.classList.toggle('active', b.dataset.nav === nav));
+  closeSide();
+  updateSend();
+}
+
+function renderPage(v, a) {
+  const body = $('pageBody');
+  body.innerHTML = '';
+  if (v === 'projects') {
+    $('pageTitle').textContent = 'Projects';
+    $('pageDesc').textContent = 'Group your chats into projects.';
+    const form = document.createElement('div');
+    form.className = 'pform';
+    form.innerHTML = '<input id="pname" placeholder="Project name" maxlength="40" aria-label="Project name"><button class="btn" id="pcreate">Create</button>';
+    body.append(form);
+    const list = document.createElement('div');
+    list.className = 'plist';
+    if (!projects.length) {
+      const p = document.createElement('p');
+      p.className = 'small';
+      p.textContent = 'No projects yet.';
+      list.append(p);
+    }
+    projects.forEach((p) => {
+      const row = document.createElement('div');
+      row.className = 'prow';
+      const open = document.createElement('button');
+      open.className = 'pname';
+      open.textContent = p.name;
+      open.onclick = () => setView('project', p.id);
+      const del = document.createElement('button');
+      del.className = 'ibtn';
+      del.setAttribute('aria-label', 'Delete project');
+      del.innerHTML = svg('x');
+      del.onclick = () => {
+        projects = projects.filter((x) => x.id !== p.id);
+        kv.set('aziz-projects', projects);
+        toast('Project deleted');
+        setView('projects');
+      };
+      row.append(open, del);
+      list.append(row);
+    });
+    body.append(list);
+    const create = () => {
+      const name = $('pname').value.trim();
+      if (!name) { toast('Write a project name'); return; }
+      const proj = { id: uid(), name, msgs: [] };
+      projects.unshift(proj);
+      kv.set('aziz-projects', projects);
+      setView('project', proj.id);
+    };
+    $('pcreate').onclick = create;
+    $('pname').onkeydown = (e) => { if (e.key === 'Enter') create(); };
+  } else if (v === 'settings') {
+    $('pageTitle').textContent = 'Settings';
+    $('pageDesc').textContent = 'Basic preferences.';
+    body.innerHTML =
+      '<div class="row"><span>Default reply language</span><select class="sel" id="lang">' +
+      LANGS.map(([k, l]) => '<option value="' + k + '"' + (k === prefs.lang ? ' selected' : '') + '>' + l + '</option>').join('') +
+      '</select></div>' +
+      '<div class="row"><span>Theme</span><select class="sel" id="theme"><option value="light">Light</option><option value="dark">Dark</option></select></div>' +
+      '<div class="row"><span>Messages left today</span><span class="small">' + left() + ' of ' + DAILY_LIMIT + '</span></div>' +
+      '<div class="row"><span>Clear all chats</span><button class="btn ghost" id="clear">Clear</button></div>';
+    $('theme').value = prefs.theme;
+    $('lang').onchange = (e) => { prefs.lang = e.target.value; kv.set('aziz-prefs', prefs); toast('Saved'); };
+    $('theme').onchange = (e) => {
+      prefs.theme = e.target.value;
+      kv.set('aziz-prefs', prefs);
+      document.documentElement.dataset.theme = prefs.theme;
+    };
+    $('clear').onclick = () => {
+      homeMsgs = [];
+      projects.forEach((p) => { p.msgs = []; });
+      kv.set('aziz-projects', projects);
+      $('hist').innerHTML = '<p class="hist-empty">Your chats will appear here.</p>';
+      activeMsgs = homeMsgs;
+      toast('All chats cleared');
+    };
+  } else {
+    const [t, d] = PAGES[a];
+    $('pageTitle').textContent = t;
+    $('pageDesc').textContent = d;
+    body.innerHTML = '<p>This part comes in the next step.</p><button class="btn ghost" id="back" style="margin-top:14px">Back to chat</button>';
+    $('back').onclick = () => setView('home');
+  }
+}
+
+function newChat() {
+  stopStreams();
+  homeMsgs = [];
+  setView('home');
+}
+
+function mic() {
+  const b = $('mic');
+  if (b.classList.contains('rec')) {
+    clearTimeout(micTimer);
+    b.classList.remove('rec');
+    return;
+  }
+  b.classList.add('rec');
+  toast('Listening (preview)');
+  micTimer = setTimeout(() => {
+    b.classList.remove('rec');
+    input.value = (input.value ? input.value + ' ' : '') + 'This is a sample voice message.';
+    grow();
+    input.focus();
+  }, 2200);
+}
+
+function closeSide() {
+  $('side').classList.remove('open');
+  $('scrim').classList.remove('show');
+}
+function toggleSide() {
+  if (narrow()) {
+    const open = $('side').classList.toggle('open');
+    $('scrim').classList.toggle('show', open);
+  } else {
+    app.classList.toggle('collapsed');
+  }
+}
+
+$('menu').onclick = toggleSide;
+$('closeSide').onclick = () => (narrow() ? closeSide() : app.classList.add('collapsed'));
+$('scrim').onclick = closeSide;
+$('newChat').onclick = newChat;
+$('mic').onclick = mic;
+$('send').onclick = send;
+$('attach').onclick = () => toast('File upload comes in the next step');
+$('share').onclick = () => {
+  if (navigator.share) navigator.share({ title: 'AZIZ AI', text: 'Chat with AZIZ AI' }).catch(() => {});
+  else toast('Sharing is not available here');
+};
+input.addEventListener('input', grow);
+input.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && desktop.matches) {
+    e.preventDefault();
+    send();
+  }
+});
+document.querySelectorAll('[data-nav]').forEach((b) => {
+  b.onclick = () => {
+    const k = b.dataset.nav;
+    if (k === 'home') setView('home');
+    else if (k === 'projects' || k === 'settings') setView(k);
+    else setView('page', k);
+  };
+});
+setView('home');
+grow();
+</script>
+</body>
+</html>
