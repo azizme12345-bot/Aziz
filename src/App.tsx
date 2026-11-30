@@ -39,6 +39,7 @@ import {
   uid,
 } from './utils/storage';
 import { extractZipInBrowser } from './utils/zipAnalyzer';
+import { usePWAInstall } from './hooks/usePWAInstall';
 
 const TEXT_EXTENSIONS = new Set([
   'txt',
@@ -351,6 +352,7 @@ export default function App() {
   const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
   const [isRecording, setIsRecording] = useState(false);
   const [isTranscribing, setIsTranscribing] = useState(false);
+  const { isInstallable, isInstalled, isIOS, installApp } = usePWAInstall();
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -2284,6 +2286,22 @@ export default function App() {
                         Clear
                       </button>
                     </div>
+                    {!isInstalled && isInstallable && (
+                      <div className="row">
+                        <span>Install app</span>
+                        <button className="btn" id="installApp" onClick={installApp}>
+                          Install app
+                        </button>
+                      </div>
+                    )}
+                    {!isInstalled && !isInstallable && isIOS && (
+                      <div className="row">
+                        <span>Install app</span>
+                        <span className="small" dir="rtl">
+                          iPhone پر Share بٹن دبائیں، پھر Add to Home Screen منتخب کریں۔
+                        </span>
+                      </div>
+                    )}
                   </div>
                 </>
               )}

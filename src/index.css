@@ -75,18 +75,33 @@ button:focus-visible,textarea:focus-visible,input:focus-visible,select:focus-vis
 .bot .body{flex:1;min-width:0}
 .text{font-size:15px;line-height:1.75;white-space:pre-wrap;overflow-wrap:anywhere;padding-top:3px}
 .text[dir=rtl]{text-align:right;font-family:"Noto Naskh Arabic",Inter,-apple-system,"Segoe UI",system-ui,sans-serif;font-size:16px;line-height:1.9}
+.text .md{white-space:normal}
+.text .md p{white-space:pre-wrap}
+.text [dir=rtl]{text-align:right;font-family:"Noto Naskh Arabic",Inter,-apple-system,"Segoe UI",system-ui,sans-serif}
+.text p[dir=rtl],.text li[dir=rtl],.text blockquote[dir=rtl]{font-size:16px;line-height:1.9}
+.text p[dir=ltr],.text h1[dir=ltr],.text h2[dir=ltr],.text h3[dir=ltr],.text h4[dir=ltr],.text h5[dir=ltr],.text h6[dir=ltr],.text li[dir=ltr],.text blockquote[dir=ltr]{text-align:left;font-family:Inter,-apple-system,"Segoe UI",system-ui,sans-serif}
 .text p{margin:0 0 10px}
 .text p:last-child{margin-bottom:0}
-.text h1,.text h2,.text h3{font-weight:600;margin:14px 0 6px;line-height:1.4}
-.text h1:first-child,.text h2:first-child,.text h3:first-child{margin-top:0}
+.text h1,.text h2,.text h3,.text h4,.text h5,.text h6{font-weight:600;margin:14px 0 6px;line-height:1.4}
+.text h1:first-child,.text h2:first-child,.text h3:first-child,.text h4:first-child,.text h5:first-child,.text h6:first-child{margin-top:0}
 .text h1{font-size:1.22em}
 .text h2{font-size:1.12em}
 .text h3{font-size:1.04em}
+.text h4,.text h5,.text h6{font-size:1em}
 .text ul,.text ol{margin:6px 0 10px;padding-inline-start:22px}
 .text ul{list-style:disc}
 .text ol{list-style:decimal}
 .text li{margin:3px 0}
+.text li > p{margin:0 0 6px}
+.text li > p:last-child{margin-bottom:0}
 .text strong{font-weight:600}
+.text em{font-style:italic}
+.text hr{border:0;border-top:1px solid var(--line);margin:14px 0}
+.text blockquote{margin:10px 0;padding-inline-start:12px;border-inline-start:3px solid var(--line);color:var(--muted)}
+.text a{color:var(--accent);text-decoration:underline;text-underline-offset:2px}
+.text table{width:100%;border-collapse:collapse;margin:10px 0;font-size:14px;display:block;overflow-x:auto}
+.text th,.text td{border:1px solid var(--line);padding:6px 10px}
+.text th{background:var(--mist);font-weight:600}
 .text code{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:.88em;background:var(--soft);padding:1px 5px;border-radius:5px;direction:ltr;unicode-bidi:embed}
 .text pre{margin:10px 0;padding:12px 14px;border-radius:12px;background:var(--mist);border:1px solid var(--line);overflow-x:auto;direction:ltr;text-align:left;white-space:pre}
 .text pre code{background:transparent;padding:0;font-size:13px;line-height:1.55}

@@ -1,4 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
+import ReactMarkdown, { type Components } from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import { dirOf } from '../utils/storage';
 import { Icon } from './Icons';
 
 async function copyTextWithFallback(text: string): Promise<boolean> {
@@ -30,41 +33,20 @@ async function copyTextWithFallback(text: string): Promise<boolean> {
   }
 }
 
-function parseCodeSegment(segment: string): { lang: string; codeBody: string } {
-  const closed = segment.endsWith('```') && segment.length > 3;
-  const inner = closed ? segment.slice(3, -3) : segment.slice(3);
-  const firstNewline = inner.indexOf('\n');
-
-  if (firstNewline !== -1) {
-    const lang = inner.slice(0, firstNewline).trim() || 'text';
-    let codeBody = inner.slice(firstNewline + 1);
-    if (closed) {
-      if (codeBody.endsWith('\r\n')) {
-        codeBody = codeBody.slice(0, -2);
-      } else if (codeBody.endsWith('\n')) {
-        codeBody = codeBody.slice(0, -1);
-      }
-    }
-    return { lang, codeBody };
+function extractNodeText(node: React.ReactNode): string {
+  if (node === null || node === undefined || typeof node === 'boolean') return '';
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (Array.isArray(node)) return node.map(extractNodeText).join('');
+  if (React.isValidElement<{ children?: React.ReactNode }>(node)) {
+    return extractNodeText(node.props.children);
   }
-
-  const singleLineMatch = inner.match(/^([A-Za-z0-9_+-]+)\s+([\s\S]*)$/);
-  if (singleLineMatch) {
-    return { lang: singleLineMatch[1], codeBody: singleLineMatch[2] };
-  }
-
-  if (!closed && /^[A-Za-z0-9_+-]+$/.test(inner.trim())) {
-    return { lang: inner.trim() || 'text', codeBody: '' };
-  }
-
-  return { lang: 'text', codeBody: inner };
+  return '';
 }
 
 const CodeBlock: React.FC<{
   lang: string;
   codeBody: string;
-  showCaret: boolean;
-}> = ({ lang, codeBody, showCaret }) => {
+}> = ({ lang, codeBody }) => {
   const [copyStatus, setCopyStatus] = useState<'idle' | 'copied' | 'failed'>('idle');
   const timerRef = useRef<number | null>(null);
 
@@ -101,151 +83,76 @@ const CodeBlock: React.FC<{
         </button>
       </div>
       <pre>
-        <code>
-          {codeBody}
-          {showCaret ? <span className="caret" /> : null}
-        </code>
+        <code>{codeBody}</code>
       </pre>
     </div>
   );
 };
 
-function renderInline(text: string): React.ReactNode[] {
-  const parts: React.ReactNode[] = [];
-  const regex = /(`[^`\n]+`|\*\*[^*\n]+?\*\*)/g;
-  let lastIndex = 0;
-  let match: RegExpExecArray | null;
-  let key = 0;
+const REMARK_PLUGINS = [remarkGfm];
 
-  while ((match = regex.exec(text)) !== null) {
-    if (match.index > lastIndex) {
-      parts.push(text.slice(lastIndex, match.index));
-    }
-    const token = match[0];
-    if (token.startsWith('`') && token.endsWith('`')) {
-      parts.push(<code key={key++}>{token.slice(1, -1)}</code>);
-    } else if (token.startsWith('**') && token.endsWith('**')) {
-      parts.push(<strong key={key++}>{token.slice(2, -2)}</strong>);
-    }
-    lastIndex = regex.lastIndex;
-  }
-
-  if (lastIndex < text.length) {
-    parts.push(text.slice(lastIndex));
-  }
-
-  return parts;
-}
-
-function renderLinesBlock(block: string, blockKey: number, trailingCaret: boolean): React.ReactNode {
-  const lines = block.split('\n');
-  const elements: React.ReactNode[] = [];
-  let i = 0;
-  let k = 0;
-
-  while (i < lines.length) {
-    const line = lines[i];
-    const trimmed = line.trim();
-
-    if (!trimmed) {
-      i++;
-      continue;
-    }
-
-    const isLastLineInBlock = (idx: number) => idx === lines.length - 1;
-
-    // Heading (#, ##, ###)
-    const headingMatch = trimmed.match(/^(#{1,3})\s+(.+)$/);
-    if (headingMatch) {
-      const level = headingMatch[1].length;
-      const content = renderInline(headingMatch[2]);
-      const caret = trailingCaret && isLastLineInBlock(i) ? <span className="caret" /> : null;
-      if (level === 1) {
-        elements.push(
-          <h1 key={`${blockKey}-${k++}`}>
-            {content}
-            {caret}
-          </h1>
-        );
-      } else if (level === 2) {
-        elements.push(
-          <h2 key={`${blockKey}-${k++}`}>
-            {content}
-            {caret}
-          </h2>
-        );
-      } else {
-        elements.push(
-          <h3 key={`${blockKey}-${k++}`}>
-            {content}
-            {caret}
-          </h3>
-        );
-      }
-      i++;
-      continue;
-    }
-
-    // Unordered list (- or *)
-    if (/^[-*]\s+/.test(trimmed)) {
-      const items: React.ReactNode[] = [];
-      while (i < lines.length && /^[-*]\s+/.test(lines[i].trim())) {
-        const itemText = lines[i].trim().replace(/^[-*]\s+/, '');
-        const caret = trailingCaret && isLastLineInBlock(i) ? <span className="caret" /> : null;
-        items.push(
-          <li key={i}>
-            {renderInline(itemText)}
-            {caret}
-          </li>
-        );
-        i++;
-      }
-      elements.push(<ul key={`${blockKey}-${k++}`}>{items}</ul>);
-      continue;
-    }
-
-    // Ordered list (1. 2. ...)
-    if (/^\d+\.\s+/.test(trimmed)) {
-      const items: React.ReactNode[] = [];
-      while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
-        const itemText = lines[i].trim().replace(/^\d+\.\s+/, '');
-        const caret = trailingCaret && isLastLineInBlock(i) ? <span className="caret" /> : null;
-        items.push(
-          <li key={i}>
-            {renderInline(itemText)}
-            {caret}
-          </li>
-        );
-        i++;
-      }
-      elements.push(<ol key={`${blockKey}-${k++}`}>{items}</ol>);
-      continue;
-    }
-
-    // Paragraph lines until blank line or next heading/list
-    const paraLines: string[] = [];
-    while (
-      i < lines.length &&
-      lines[i].trim() &&
-      !/^#{1,3}\s+/.test(lines[i].trim()) &&
-      !/^[-*]\s+/.test(lines[i].trim()) &&
-      !/^\d+\.\s+/.test(lines[i].trim())
-    ) {
-      paraLines.push(lines[i]);
-      i++;
-    }
-    const lastIdx = i - 1;
-    const caret = trailingCaret && isLastLineInBlock(lastIdx) ? <span className="caret" /> : null;
-    elements.push(
-      <p key={`${blockKey}-${k++}`}>
-        {renderInline(paraLines.join('\n'))}
-        {caret}
-      </p>
+const MARKDOWN_COMPONENTS: Components = {
+  p({ children }) {
+    return <p dir={dirOf(extractNodeText(children))}>{children}</p>;
+  },
+  h1({ children }) {
+    return <h1 dir={dirOf(extractNodeText(children))}>{children}</h1>;
+  },
+  h2({ children }) {
+    return <h2 dir={dirOf(extractNodeText(children))}>{children}</h2>;
+  },
+  h3({ children }) {
+    return <h3 dir={dirOf(extractNodeText(children))}>{children}</h3>;
+  },
+  h4({ children }) {
+    return <h4 dir={dirOf(extractNodeText(children))}>{children}</h4>;
+  },
+  h5({ children }) {
+    return <h5 dir={dirOf(extractNodeText(children))}>{children}</h5>;
+  },
+  h6({ children }) {
+    return <h6 dir={dirOf(extractNodeText(children))}>{children}</h6>;
+  },
+  ul({ children }) {
+    return <ul dir={dirOf(extractNodeText(children))}>{children}</ul>;
+  },
+  ol({ children }) {
+    return <ol dir={dirOf(extractNodeText(children))}>{children}</ol>;
+  },
+  li({ children }) {
+    return <li dir={dirOf(extractNodeText(children))}>{children}</li>;
+  },
+  blockquote({ children }) {
+    return <blockquote dir={dirOf(extractNodeText(children))}>{children}</blockquote>;
+  },
+  td({ children }) {
+    return <td dir={dirOf(extractNodeText(children))}>{children}</td>;
+  },
+  th({ children }) {
+    return <th dir={dirOf(extractNodeText(children))}>{children}</th>;
+  },
+  a({ href, children }) {
+    return (
+      <a href={href} target="_blank" rel="noopener noreferrer">
+        {children}
+      </a>
     );
-  }
-
-  return <React.Fragment key={blockKey}>{elements}</React.Fragment>;
-}
+  },
+  pre({ children }) {
+    const firstChild = React.Children.toArray(children)[0];
+    if (React.isValidElement<{ className?: string; children?: React.ReactNode }>(firstChild)) {
+      const className =
+        typeof firstChild.props.className === 'string' ? firstChild.props.className : '';
+      const langMatch = /language-([^\s]+)/.exec(className);
+      const lang = langMatch?.[1] || 'text';
+      const rawCode = extractNodeText(firstChild.props.children);
+      const codeBody = rawCode.endsWith('\n') ? rawCode.slice(0, -1) : rawCode;
+      return <CodeBlock lang={lang} codeBody={codeBody} />;
+    }
+    const fallbackCode = extractNodeText(children).replace(/\n$/, '');
+    return <CodeBlock lang="text" codeBody={fallbackCode} />;
+  },
+};
 
 export const FormattedText: React.FC<{
   text: string;
@@ -255,27 +162,12 @@ export const FormattedText: React.FC<{
     return showCaret ? <span className="caret" /> : null;
   }
 
-  // Split by fenced code blocks ```...```
-  const segments = text.split(/(```[\s\S]*?```|```[\s\S]*$)/g).filter((s) => s.length > 0);
-
   return (
-    <>
-      {segments.map((segment, idx) => {
-        const isLastSegment = idx === segments.length - 1;
-        if (segment.startsWith('```')) {
-          const { lang, codeBody } = parseCodeSegment(segment);
-          return (
-            <CodeBlock
-              key={idx}
-              lang={lang}
-              codeBody={codeBody}
-              showCaret={showCaret && isLastSegment}
-            />
-          );
-        }
-
-        return renderLinesBlock(segment, idx, showCaret && isLastSegment);
-      })}
-    </>
+    <div className="md">
+      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={MARKDOWN_COMPONENTS}>
+        {text}
+      </ReactMarkdown>
+      {showCaret ? <span className="caret" /> : null}
+    </div>
   );
 };
