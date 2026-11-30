@@ -3,6 +3,7 @@ import { FormattedText } from './components/FormattedText';
 import { Icon } from './components/Icons';
 import {
   DAILY_LIMIT,
+  DAILY_LIMIT_ENABLED,
   FRIENDLY_ERRORS,
   IMAGE_JPEG_QUALITY,
   LANGS,
@@ -918,7 +919,7 @@ export default function App() {
       return;
     }
 
-    if (getMessagesLeft() <= 0) {
+    if (DAILY_LIMIT_ENABLED && getMessagesLeft() <= 0) {
       setMessagesLeft(0);
       return;
     }
@@ -2280,12 +2281,14 @@ export default function App() {
                         <option value="dark">Dark</option>
                       </select>
                     </div>
-                    <div className="row">
-                      <span>Messages left today</span>
-                      <span className="small">
-                        {messagesLeft} of {DAILY_LIMIT}
-                      </span>
-                    </div>
+                    {DAILY_LIMIT_ENABLED && (
+                      <div className="row">
+                        <span>Messages left today</span>
+                        <span className="small">
+                          {messagesLeft} of {DAILY_LIMIT}
+                        </span>
+                      </div>
+                    )}
                     <div className="row">
                       <span>Clear all chats</span>
                       <button className="btn ghost" id="clear" onClick={handleClearAllChats}>
@@ -2446,17 +2449,19 @@ export default function App() {
                 className="send"
                 id="send"
                 aria-label="Send message"
-                disabled={busy || isPreparingFiles || messagesLeft <= 0}
+                disabled={busy || isPreparingFiles || (DAILY_LIMIT_ENABLED && messagesLeft <= 0)}
                 onClick={handleSend}
               >
                 <Icon name="up" />
               </button>
             </div>
-            <p className="note" id="note">
-              {messagesLeft > 0
-                ? `Messages left today: ${messagesLeft} · Enter to send · Shift + Enter for a new line`
-                : 'Daily limit reached'}
-            </p>
+            {DAILY_LIMIT_ENABLED && (
+              <p className="note" id="note">
+                {messagesLeft > 0
+                  ? `Messages left today: ${messagesLeft} · Enter to send · Shift + Enter for a new line`
+                  : 'Daily limit reached'}
+              </p>
+            )}
           </div>
         )}
       </main>

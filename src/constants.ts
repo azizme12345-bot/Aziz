@@ -1,3 +1,4 @@
+export const DAILY_LIMIT_ENABLED = false;
 export const DAILY_LIMIT = 20;
 export const MAX_SAVED_CHATS = 50;
 export const MAX_FILE_BYTES = 12 * 1024 * 1024;
