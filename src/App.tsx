@@ -592,22 +592,53 @@ export default function App() {
       targetView: 'home' | 'project',
       targetId: string,
       botId: string,
-      signal: AbortSignal
+      signal: AbortSignal,
+      restoreOnFail?: ChatMessage
     ) => {
+      const applyFailure = (friendlyErr: string) => {
+        if (restoreOnFail) {
+          const errBot: ChatMessage = {
+            id: uid(),
+            role: 'bot',
+            text: friendlyErr,
+            done: true,
+            isError: true,
+          };
+          updateActiveMessages(
+            targetView,
+            targetId,
+            (msgs) => {
+              const out: ChatMessage[] = [];
+              for (const m of msgs) {
+                if (m.id === botId) {
+                  out.push(restoreOnFail, errBot);
+                } else {
+                  out.push(m);
+                }
+              }
+              return out;
+            },
+            true
+          );
+        } else {
+          updateActiveMessages(
+            targetView,
+            targetId,
+            (msgs) =>
+              msgs.map((m) =>
+                m.id === botId
+                  ? { ...m, text: friendlyErr, done: true, isError: true, statusNote: undefined }
+                  : m
+              ),
+            true
+          );
+        }
+      };
+
       if (!res.ok) {
         const data = await safeReadJson<ApiErrorPayload>(res);
         const friendlyErr = resolveClientErrorMessage(res, data, null);
-        updateActiveMessages(
-          targetView,
-          targetId,
-          (msgs) =>
-            msgs.map((m) =>
-              m.id === botId
-                ? { ...m, text: friendlyErr, done: true, isError: true, statusNote: undefined }
-                : m
-            ),
-          true
-        );
+        applyFailure(friendlyErr);
         setBusy(false);
         return;
       }
@@ -646,39 +677,13 @@ export default function App() {
         }
 
         const friendlyErr = resolveClientErrorMessage(res, data, null);
-        updateActiveMessages(
-          targetView,
-          targetId,
-          (msgs) =>
-            msgs.map((m) =>
-              m.id === botId
-                ? { ...m, text: friendlyErr, done: true, isError: true, statusNote: undefined }
-                : m
-            ),
-          true
-        );
+        applyFailure(friendlyErr);
         setBusy(false);
         return;
       }
 
       if (!res.body) {
-        updateActiveMessages(
-          targetView,
-          targetId,
-          (msgs) =>
-            msgs.map((m) =>
-              m.id === botId
-                ? {
-                    ...m,
-                    text: FRIENDLY_ERRORS.UNKNOWN,
-                    done: true,
-                    isError: true,
-                    statusNote: undefined,
-                  }
-                : m
-            ),
-          true
-        );
+        applyFailure(FRIENDLY_ERRORS.UNKNOWN);
         setBusy(false);
         return;
       }
@@ -716,13 +721,17 @@ export default function App() {
         activeStreamFinishRef.current = null;
 
         if (isAborted) {
-          updateActiveMessages(targetView, targetId, (msgs) =>
-            shownText
-              ? msgs.map((m) =>
-                  m.id === botId ? { ...m, text: shownText, done: true, statusNote: undefined } : m
-                )
-              : msgs.filter((m) => m.id !== botId)
-          );
+          updateActiveMessages(targetView, targetId, (msgs) => {
+            if (shownText) {
+              return msgs.map((m) =>
+                m.id === botId ? { ...m, text: shownText, done: true, statusNote: undefined } : m
+              );
+            }
+            if (restoreOnFail) {
+              return msgs.map((m) => (m.id === botId ? restoreOnFail : m));
+            }
+            return msgs.filter((m) => m.id !== botId);
+          });
           setBusy(false);
           return;
         }
@@ -739,17 +748,7 @@ export default function App() {
 
         if (streamError) {
           if (!finalClean) {
-            updateActiveMessages(
-              targetView,
-              targetId,
-              (msgs) =>
-                msgs.map((m) =>
-                  m.id === botId
-                    ? { ...m, text: streamError!, done: true, isError: true, statusNote: undefined }
-                    : m
-                ),
-              true
-            );
+            applyFailure(streamError);
           } else {
             const errBot: ChatMessage = {
               id: uid(),
@@ -778,23 +777,7 @@ export default function App() {
         }
 
         if (!finalClean) {
-          updateActiveMessages(
-            targetView,
-            targetId,
-            (msgs) =>
-              msgs.map((m) =>
-                m.id === botId
-                  ? {
-                      ...m,
-                      text: FRIENDLY_ERRORS.UNKNOWN,
-                      done: true,
-                      isError: true,
-                      statusNote: undefined,
-                    }
-                  : m
-              ),
-            true
-          );
+          applyFailure(FRIENDLY_ERRORS.UNKNOWN);
           setBusy(false);
           return;
         }
@@ -1391,7 +1374,116 @@ export default function App() {
       }
     }
 
+    const buildChatRequestBody = (conversationForApi: ChatMessage[]) =>
+      JSON.stringify({
+        defaultLang: prefs.lang,
+        userProfile: userProfile.trim() ? userProfile : undefined,
+        messages: conversationForApi.map((m) => {
+          const rawAtts =
+            m.attachments && m.attachments.length > 0
+              ? m.attachments
+              : m.attachment
+                ? [m.attachment]
+                : [];
+
+          const apiAtts = rawAtts
+            .filter((a) => {
+              if (a.isZip) return false;
+              if (a.fileUri) {
+                if (a.expiresAt) {
+                  const expMs = Date.parse(a.expiresAt);
+                  if (Number.isFinite(expMs) && Date.now() >= expMs - 60_000) {
+                    return false;
+                  }
+                }
+                return true;
+              }
+              return Boolean(a.data);
+            })
+            .map((a) => ({
+              name: a.name,
+              mimeType: a.mimeType,
+              data: a.fileUri ? undefined : a.data,
+              fileUri: a.fileUri,
+            }));
+
+          return {
+            role: m.role,
+            text: m.text,
+            isError: m.isError,
+            attachments: apiAtts.length > 0 ? apiAtts : undefined,
+          };
+        }),
+      });
+
     const conversationForApi = [...existingMsgs, currentUserMsg];
+
+    try {
+      const res = await fetch('/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: buildChatRequestBody(conversationForApi),
+      });
+
+      await consumeSseResponse(res, targetView, targetId, botId, controller.signal);
+    } catch (err) {
+      if ((err as Error)?.name === 'AbortError') {
+        updateActiveMessages(targetView, targetId, (msgs) => msgs.filter((m) => m.id !== botId));
+        return;
+      }
+      const friendlyErr = resolveClientErrorMessage(null, null, err);
+      updateActiveMessages(
+        targetView,
+        targetId,
+        (msgs) =>
+          msgs.map((m) =>
+            m.id === botId
+              ? { ...m, text: friendlyErr, done: true, isError: true, statusNote: undefined }
+              : m
+          ),
+        true
+      );
+      setBusy(false);
+    } finally {
+      if (chatAbortRef.current === controller) {
+        chatAbortRef.current = null;
+      }
+    }
+  };
+
+  const handleRegenerate = async (targetBot: ChatMessage) => {
+    if (busy || isPreparingFiles) return;
+    if (DAILY_LIMIT_ENABLED && getMessagesLeft() <= 0) {
+      setMessagesLeft(0);
+      return;
+    }
+
+    const targetView: 'home' | 'project' = view === 'project' && activeProject ? 'project' : 'home';
+    const targetId = targetView === 'project' && activeProject ? activeProject.id : activeHomeId;
+    if (!targetId) return;
+
+    const botIdx = activeMsgs.findIndex((msg) => msg.id === targetBot.id);
+    if (botIdx <= 0 || activeMsgs[botIdx - 1]?.role !== 'user') return;
+
+    stopAudio();
+
+    const conversationForApi = activeMsgs.slice(0, botIdx);
+    const previousReply = activeMsgs[botIdx];
+    const newBotId = uid();
+    const botPlaceholder: ChatMessage = {
+      id: newBotId,
+      role: 'bot',
+      text: '',
+      done: false,
+    };
+
+    updateActiveMessages(targetView, targetId, () => [...conversationForApi, botPlaceholder]);
+    setBusy(true);
+    window.requestAnimationFrame(scrollDown);
+
+    const controller = new AbortController();
+    chatAbortRef.current = controller;
 
     try {
       const res = await fetch('/api/chat', {
@@ -1440,22 +1532,43 @@ export default function App() {
         }),
       });
 
-      await consumeSseResponse(res, targetView, targetId, botId, controller.signal);
+      await consumeSseResponse(
+        res,
+        targetView,
+        targetId,
+        newBotId,
+        controller.signal,
+        previousReply
+      );
     } catch (err) {
       if ((err as Error)?.name === 'AbortError') {
-        updateActiveMessages(targetView, targetId, (msgs) => msgs.filter((m) => m.id !== botId));
+        updateActiveMessages(targetView, targetId, (msgs) =>
+          msgs.map((m) => (m.id === newBotId ? previousReply : m))
+        );
         return;
       }
       const friendlyErr = resolveClientErrorMessage(null, null, err);
+      const errBot: ChatMessage = {
+        id: uid(),
+        role: 'bot',
+        text: friendlyErr,
+        done: true,
+        isError: true,
+      };
       updateActiveMessages(
         targetView,
         targetId,
-        (msgs) =>
-          msgs.map((m) =>
-            m.id === botId
-              ? { ...m, text: friendlyErr, done: true, isError: true, statusNote: undefined }
-              : m
-          ),
+        (msgs) => {
+          const out: ChatMessage[] = [];
+          for (const m of msgs) {
+            if (m.id === newBotId) {
+              out.push(previousReply, errBot);
+            } else {
+              out.push(m);
+            }
+          }
+          return out;
+        },
         true
       );
       setBusy(false);
@@ -1976,6 +2089,16 @@ export default function App() {
 
   const activeNavKey = view === 'project' ? 'projects' : view === 'page' ? arg : view;
 
+  let regenerableBotId: string | null = null;
+  for (let i = activeMsgs.length - 1; i >= 1; i--) {
+    const candidate = activeMsgs[i];
+    if (candidate.role !== 'bot') break;
+    if (activeMsgs[i - 1]?.role === 'user') {
+      regenerableBotId = candidate.id;
+      break;
+    }
+  }
+
   return (
     <div className={`app${collapsed ? ' collapsed' : ''}`} id="app">
       <aside className={`side${mobileOpen ? ' open' : ''}`} id="side">
@@ -2180,6 +2303,16 @@ export default function App() {
                                   <i />
                                 </span>
                               </button>
+                              {m.id === regenerableBotId && (
+                                <button
+                                  className="act"
+                                  disabled={busy || isPreparingFiles}
+                                  onClick={() => handleRegenerate(m)}
+                                >
+                                  <Icon name="refresh" />
+                                  Regenerate
+                                </button>
+                              )}
                             </>
                           )}
                         </div>

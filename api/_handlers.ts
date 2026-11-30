@@ -462,6 +462,11 @@ function buildSystemInstruction(defaultLang: string, userProfile?: string): stri
     '- Keep answers short by default: 3 to 6 lines, or a short list. Give more detail only when the user asks for it.',
     '- If you are not sure, say so in one line. Do not invent facts or links.',
     '- Follow the "User profile" for tone, style and answer length.',
+    '- When the user asks for a prompt, a format, a template, a form, a checklist, text to copy, or code, put the whole requested content inside one fenced code block (triple backticks) so the user can copy it with one click.',
+    '- Use the language name "text" for the block when the content is not code, and the programming language name when it is code.',
+    '- Never split one prompt or form across several code blocks.',
+    '- Never write a prompt or form outside a code block.',
+    '- Put at most one short line before the block, and nothing after it.',
   ];
 
   const cleanProfile =

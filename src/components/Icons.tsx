@@ -1,6 +1,6 @@
 import React from 'react';
 
-export type IconName = 'menu' | 'x' | 'plus' | 'up' | 'mic' | 'copy' | 'speak' | 'share';
+export type IconName = 'menu' | 'x' | 'plus' | 'up' | 'mic' | 'copy' | 'speak' | 'share' | 'refresh';
 
 export const Icon: React.FC<{ name: IconName }> = ({ name }) => {
   return (
@@ -41,6 +41,12 @@ export const Icon: React.FC<{ name: IconName }> = ({ name }) => {
           <circle cx="6" cy="12" r="3" />
           <circle cx="18" cy="19" r="3" />
           <path d="m8.7 10.7 6.6-4.4M8.7 13.3l6.6 4.4" />
+        </>
+      )}
+      {name === 'refresh' && (
+        <>
+          <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+          <path d="M21 3v6h-6" />
         </>
       )}
     </svg>

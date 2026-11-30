@@ -121,6 +121,8 @@ button:focus-visible,textarea:focus-visible,input:focus-visible,select:focus-vis
 .acts.show{opacity:1}
 .act{height:30px;padding:0 9px;border-radius:8px;display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);transition:background .2s,color .2s}
 .act:hover{background:var(--soft)}
+.act:disabled{opacity:.45;cursor:default}
+.act:disabled:hover{background:transparent}
 .act svg{width:15px;height:15px}
 .act.on{color:var(--accent)}
 .wave{display:none;gap:2px;align-items:center;height:12px}
