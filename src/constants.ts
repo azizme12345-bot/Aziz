@@ -9,6 +9,7 @@ export const MAX_VIDEOS_PER_MSG = 10;
 export const MAX_IMAGE_SIDE = 1600;
 export const IMAGE_JPEG_QUALITY = 0.85;
 export const MAX_ZIP_TEXT_CHARS = 200_000;
+export const MAX_USER_PROFILE_CHARS = 2000;
 export const RTL = /[\u0600-\u06FF]/;
 
 export const FRIENDLY_ERRORS = {

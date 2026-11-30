@@ -1,9 +1,10 @@
-import { DAILY_LIMIT, MAX_SAVED_CHATS, RTL } from '../constants';
+import { DAILY_LIMIT, MAX_SAVED_CHATS, MAX_USER_PROFILE_CHARS, RTL } from '../constants';
 import type { ChatMessage, HomeChat, LastOpenState, Project, Usage } from '../types';
 
 const CHATS_KEY = 'aziz-chats';
 const PROJECTS_KEY = 'aziz-projects';
 const LAST_OPEN_KEY = 'aziz-last-open';
+const USER_PROFILE_KEY = 'aziz-user-profile';
 
 export const kv = {
   get<T>(k: string, d: T): T {
@@ -212,4 +213,28 @@ export function loadLastOpen(): LastOpenState | null {
 
 export function saveLastOpen(state: LastOpenState): void {
   kv.set(LAST_OPEN_KEY, state);
+}
+
+export function loadUserProfile(): string {
+  try {
+    const raw = localStorage.getItem(USER_PROFILE_KEY);
+    return typeof raw === 'string' ? raw.slice(0, MAX_USER_PROFILE_CHARS) : '';
+  } catch {
+    return '';
+  }
+}
+
+export function saveUserProfile(text: string): string {
+  const clean = (typeof text === 'string' ? text : '').slice(0, MAX_USER_PROFILE_CHARS);
+  try {
+    if (clean.trim()) {
+      localStorage.setItem(USER_PROFILE_KEY, clean);
+    } else {
+      localStorage.removeItem(USER_PROFILE_KEY);
+      return '';
+    }
+  } catch {
+    // Ignore storage quota errors cleanly
+  }
+  return clean;
 }

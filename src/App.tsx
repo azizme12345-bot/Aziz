@@ -11,6 +11,7 @@ import {
   MAX_IMAGE_BYTES,
   MAX_IMAGE_SIDE,
   MAX_SAVED_CHATS,
+  MAX_USER_PROFILE_CHARS,
   MAX_VIDEOS_PER_MSG,
   MAX_VIDEO_BYTES,
   MAX_ZIP_BYTES,
@@ -33,9 +34,11 @@ import {
   loadLastOpen,
   loadSavedChats,
   loadSavedProjects,
+  loadUserProfile,
   saveChatsSafe,
   saveLastOpen,
   saveProjectsSafe,
+  saveUserProfile,
   uid,
 } from './utils/storage';
 import { extractZipInBrowser } from './utils/zipAnalyzer';
@@ -352,6 +355,8 @@ export default function App() {
   const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
   const [isRecording, setIsRecording] = useState(false);
   const [isTranscribing, setIsTranscribing] = useState(false);
+  const [userProfile, setUserProfile] = useState<string>(() => loadUserProfile());
+  const [profileDraft, setProfileDraft] = useState<string>(() => loadUserProfile());
   const { isInstallable, isInstalled, isIOS, installApp } = usePWAInstall();
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -1394,6 +1399,7 @@ export default function App() {
         signal: controller.signal,
         body: JSON.stringify({
           defaultLang: prefs.lang,
+          userProfile: userProfile.trim() ? userProfile : undefined,
           messages: conversationForApi.map((m) => {
             const rawAtts =
               m.attachments && m.attachments.length > 0
@@ -2285,6 +2291,41 @@ export default function App() {
                       <button className="btn ghost" id="clear" onClick={handleClearAllChats}>
                         Clear
                       </button>
+                    </div>
+                    <div className="row-col">
+                      <label htmlFor="userProfile">About me and how to answer</label>
+                      <p className="small profile-hint" dir="rtl">
+                        یہاں اپنے بارے میں لکھیں: آپ کیا کرتے ہیں، کیا چاہتے ہیں، اور کس طرح جواب چاہتے ہیں۔
+                      </p>
+                      <textarea
+                        id="userProfile"
+                        className="profile-area"
+                        rows={6}
+                        maxLength={MAX_USER_PROFILE_CHARS}
+                        dir={profileDraft ? dirOf(profileDraft) : 'ltr'}
+                        value={profileDraft}
+                        onChange={(e) =>
+                          setProfileDraft(e.target.value.slice(0, MAX_USER_PROFILE_CHARS))
+                        }
+                      />
+                      <div className="profile-foot">
+                        <span className="small">
+                          {profileDraft.length}/{MAX_USER_PROFILE_CHARS}
+                        </span>
+                        <button
+                          type="button"
+                          className="btn"
+                          id="saveProfile"
+                          onClick={() => {
+                            const saved = saveUserProfile(profileDraft);
+                            setUserProfile(saved);
+                            setProfileDraft(saved);
+                            toast('Saved');
+                          }}
+                        >
+                          Save
+                        </button>
+                      </div>
                     </div>
                     {!isInstalled && isInstallable && (
                       <div className="row">

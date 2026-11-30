@@ -25,6 +25,7 @@ const MAX_IMAGES_PER_MSG = 20;
 const MAX_VIDEOS_PER_MSG = 10;
 const MAX_AUDIO_BYTES = 20 * 1024 * 1024;
 const MAX_ZIP_TEXT_CHARS = 200_000;
+const MAX_USER_PROFILE_CHARS = 2000;
 const MAX_JSON_BODY_BYTES = 60 * 1024 * 1024;
 
 const ALLOWED_IMAGE_MIMES = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp']);
@@ -436,14 +437,14 @@ function pcmToWavBuffer(
   return Buffer.concat([header, pcmBuffer]);
 }
 
-function buildSystemInstruction(defaultLang: string): string {
+function buildSystemInstruction(defaultLang: string, userProfile?: string): string {
   const defaultLanguageName = LANG_NAMES[defaultLang] || 'Auto';
   const defaultRule =
     defaultLang && defaultLang !== 'auto'
       ? `The user's default reply language setting is ${defaultLanguageName}. Unless the user explicitly asks for or names a different language in the chat, reply in ${defaultLanguageName}.`
       : 'No fixed default language is selected. If the user does not name a specific language, reply in the same language the user wrote their message in.';
 
-  return [
+  const lines = [
     'You are AZIZ AI, a helpful, honest, and clear assistant.',
     'Language rules:',
     '- Always reply in the language the user asks for in the chat (such as Urdu, Hindi, English, Chinese, Arabic, or any other language). A language requested in the chat always overrides the default setting.',
@@ -452,7 +453,24 @@ function buildSystemInstruction(defaultLang: string): string {
     '- If you are unsure about something or do not have enough information, say clearly that you do not know.',
     '- Never invent or guess URLs or links.',
     '- Use bold text, lists, headings, and code blocks when helpful to keep answers clear and easy to read.',
-  ].join('\n');
+    'Understanding the user:',
+    '- Read the whole message first. Answer what the user actually asked, not a related topic.',
+    "- If the message is unclear, or you do not understand the problem, ask ONE short question in the user's language. Do not guess, and do not write a long answer based on a guess.",
+    '- Ask at most one question per reply. Do not repeat a question the user has already answered in this chat.',
+    '- When the user reports a problem with this app, first ask which button or screen is involved and what happens, before suggesting any fix.',
+    '- Never suggest a feature that the app already has. The app already has: Copy and Listen under each reply, voice input (microphone), file and ZIP attachment, ZIP code analysis, projects, chat history, a daily message limit, and settings. Do not ask the user to add these again.',
+    '- Keep answers short by default: 3 to 6 lines, or a short list. Give more detail only when the user asks for it.',
+    '- If you are not sure, say so in one line. Do not invent facts or links.',
+    '- Follow the "User profile" for tone, style and answer length.',
+  ];
+
+  const cleanProfile =
+    typeof userProfile === 'string' ? userProfile.trim().slice(0, MAX_USER_PROFILE_CHARS) : '';
+  if (cleanProfile) {
+    lines.push('', 'User profile:', cleanProfile);
+  }
+
+  return lines.join('\n');
 }
 
 function buildZipAnalysisSystemInstruction(): string {
@@ -699,8 +717,9 @@ export async function handleChat(req: ApiRequest, res: ServerResponse): Promise<
     const body = await readJsonBody<{
       messages?: ChatMessagePayload[];
       defaultLang?: string;
+      userProfile?: string;
     }>(req);
-    const { messages, defaultLang } = body;
+    const { messages, defaultLang, userProfile } = body;
 
     if (!Array.isArray(messages) || messages.length === 0) {
       sendJson(res, 400, { error: URDU_ERRORS.UNKNOWN, errorCode: 'UNKNOWN' });
@@ -812,7 +831,8 @@ export async function handleChat(req: ApiRequest, res: ServerResponse): Promise<
     }
 
     const systemInstruction = buildSystemInstruction(
-      typeof defaultLang === 'string' ? defaultLang : 'auto'
+      typeof defaultLang === 'string' ? defaultLang : 'auto',
+      userProfile
     );
 
     initSseHeaders(res);
