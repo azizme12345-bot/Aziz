@@ -2103,9 +2103,7 @@ export default function App() {
     <div className={`app${collapsed ? ' collapsed' : ''}`} id="app">
       <aside className={`side${mobileOpen ? ' open' : ''}`} id="side">
         <div className="side-head">
-          <div className="brand">
-            <span className="mark">A</span>AZIZ AI
-          </div>
+          <div className="brand">AZIZ AI</div>
           <button className="ibtn" id="closeSide" aria-label="Close sidebar" onClick={closeSide}>
             <Icon name="x" />
           </button>
@@ -2226,7 +2224,6 @@ export default function App() {
             <section className="thread" id="thread">
               {activeMsgs.length === 0 && (
                 <div className="welcome" id="welcome">
-                  <div className="mark">A</div>
                   <h1>How can I help you today?</h1>
                   <p>Ask a question, explore an idea, or create something new.</p>
                 </div>
@@ -2264,7 +2261,6 @@ export default function App() {
                     </div>
                   ) : (
                     <div className="msg bot" key={m.id}>
-                      <div className="mark">A</div>
                       <div className="body">
                         {!m.done && !m.text && (
                           <div className="dots">
