@@ -1,8 +1,23 @@
 import React from 'react';
 
-export type IconName = 'menu' | 'x' | 'plus' | 'up' | 'mic' | 'copy' | 'speak' | 'share' | 'refresh';
+export type IconName =
+  | 'menu'
+  | 'x'
+  | 'plus'
+  | 'up'
+  | 'mic'
+  | 'copy'
+  | 'check'
+  | 'speak'
+  | 'play'
+  | 'stop'
+  | 'share'
+  | 'share-box'
+  | 'thumbs-up'
+  | 'thumbs-down'
+  | 'refresh';
 
-export const Icon: React.FC<{ name: IconName }> = ({ name }) => {
+export const Icon: React.FC<{ name: IconName; filled?: boolean }> = ({ name, filled = false }) => {
   return (
     <svg
       viewBox="0 0 24 24"
@@ -29,12 +44,15 @@ export const Icon: React.FC<{ name: IconName }> = ({ name }) => {
           <path d="M5 15V5a2 2 0 0 1 2-2h10" />
         </>
       )}
+      {name === 'check' && <path d="M20 6 9 17l-5-5" />}
       {name === 'speak' && (
         <>
           <path d="M11 5 6 9H2v6h4l5 4V5z" />
           <path d="M15.5 8.5a5 5 0 0 1 0 7M19 5a9 9 0 0 1 0 14" />
         </>
       )}
+      {name === 'play' && <polygon points="7 5 19 12 7 19 7 5" />}
+      {name === 'stop' && <rect x="6" y="6" width="12" height="12" rx="2" />}
       {name === 'share' && (
         <>
           <circle cx="18" cy="5" r="3" />
@@ -43,10 +61,51 @@ export const Icon: React.FC<{ name: IconName }> = ({ name }) => {
           <path d="m8.7 10.7 6.6-4.4M8.7 13.3l6.6 4.4" />
         </>
       )}
+      {name === 'share-box' && (
+        <>
+          <path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8" />
+          <path d="m16 6-4-4-4 4" />
+          <path d="M12 2v13" />
+        </>
+      )}
+      {name === 'thumbs-up' && (
+        <>
+          <rect
+            x="2"
+            y="10"
+            width="3.5"
+            height="11"
+            rx="1"
+            fill={filled ? 'currentColor' : 'none'}
+          />
+          <path
+            d="M7.5 10.5 11.4 3.2A2.2 2.2 0 0 1 15 4.8L14 10h5.6a2 2 0 0 1 1.95 2.45l-1.9 7.6A2 2 0 0 1 17.7 21.5H7.5Z"
+            fill={filled ? 'currentColor' : 'none'}
+          />
+        </>
+      )}
+      {name === 'thumbs-down' && (
+        <>
+          <rect
+            x="18.5"
+            y="3"
+            width="3.5"
+            height="11"
+            rx="1"
+            fill={filled ? 'currentColor' : 'none'}
+          />
+          <path
+            d="M16.5 13.5 12.6 20.8A2.2 2.2 0 0 1 9 19.2L10 14H4.4a2 2 0 0 1-1.95-2.45l1.9-7.6A2 2 0 0 1 6.3 2.5h10.2Z"
+            fill={filled ? 'currentColor' : 'none'}
+          />
+        </>
+      )}
       {name === 'refresh' && (
         <>
-          <path d="M21 12a9 9 0 1 1-2.64-6.36" />
-          <path d="M21 3v6h-6" />
+          <path d="M3 12a9 9 0 0 1 15.36-6.36L21 8" />
+          <path d="M21 3v5h-5" />
+          <path d="M21 12a9 9 0 0 1-15.36 6.36L3 16" />
+          <path d="M3 21v-5h5" />
         </>
       )}
     </svg>

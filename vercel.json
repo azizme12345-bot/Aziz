@@ -1,4 +1,9 @@
 {
+  "functions": {
+    "api/jobs.ts": {
+      "maxDuration": 300
+    }
+  },
   "headers": [
     {
       "source": "/sw.js",

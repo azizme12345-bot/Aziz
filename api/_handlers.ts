@@ -4,6 +4,8 @@ import type { IncomingMessage, ServerResponse } from 'http';
 import os from 'os';
 import path from 'path';
 import { GoogleGenAI, createPartFromUri } from '@google/genai';
+import { Redis } from '@upstash/redis';
+import { getDeadline, waitUntil } from '@vercel/functions';
 
 export const MODELS = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'] as const;
 export const TTS_MODELS = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'] as const;
@@ -46,8 +48,84 @@ const LANG_NAMES: Record<string, string> = {
   zh: 'Chinese',
 };
 
+const JOB_TTL_SECONDS = 24 * 60 * 60;
+const JOB_KEY_PREFIX = 'aziz:job:';
+
+export interface JobRecord {
+  id: string;
+  status: 'running' | 'done' | 'error';
+  text: string;
+  error?: string;
+  updatedAt: number;
+}
+
+const memoryJobs = new Map<string, { value: JobRecord; expiresAt: number }>();
+let cachedRedisClient: Redis | null | undefined;
+
+function getRedisClient(): Redis | null {
+  if (cachedRedisClient !== undefined) return cachedRedisClient;
+  const url = process.env.KV_REST_API_URL?.trim();
+  const token = process.env.KV_REST_API_TOKEN?.trim();
+  if (url && token) {
+    cachedRedisClient = new Redis({ url, token });
+  } else {
+    cachedRedisClient = null;
+  }
+  return cachedRedisClient;
+}
+
+function pruneExpiredMemoryJobs(now: number): void {
+  if (memoryJobs.size <= 100) return;
+  for (const [key, entry] of memoryJobs.entries()) {
+    if (entry.expiresAt <= now) {
+      memoryJobs.delete(key);
+    }
+  }
+}
+
+async function saveJob(job: JobRecord): Promise<void> {
+  const redis = getRedisClient();
+  const key = `${JOB_KEY_PREFIX}${job.id}`;
+  if (redis) {
+    await redis.set(key, JSON.stringify(job), { ex: JOB_TTL_SECONDS });
+    return;
+  }
+  const now = Date.now();
+  pruneExpiredMemoryJobs(now);
+  memoryJobs.set(key, {
+    value: { ...job },
+    expiresAt: now + JOB_TTL_SECONDS * 1000,
+  });
+}
+
+async function loadJob(id: string): Promise<JobRecord | null> {
+  const redis = getRedisClient();
+  const key = `${JOB_KEY_PREFIX}${id}`;
+  if (redis) {
+    const raw = await redis.get<JobRecord | string>(key);
+    if (!raw) return null;
+    if (typeof raw === 'string') {
+      try {
+        return JSON.parse(raw) as JobRecord;
+      } catch {
+        return null;
+      }
+    }
+    return raw;
+  }
+  const entry = memoryJobs.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    memoryJobs.delete(key);
+    return null;
+  }
+  return entry.value;
+}
+
 export interface ApiRequest extends IncomingMessage {
   body?: unknown;
+  query?: Record<string, unknown>;
+  params?: Record<string, string | undefined>;
 }
 
 interface AttachmentPayload {
@@ -449,18 +527,21 @@ function buildSystemInstruction(defaultLang: string, userProfile?: string): stri
     'Language rules:',
     '- Always reply in the language the user asks for in the chat (such as Urdu, Hindi, English, Chinese, Arabic, or any other language). A language requested in the chat always overrides the default setting.',
     `- ${defaultRule}`,
-    'Accuracy and formatting rules:',
-    '- If you are unsure about something or do not have enough information, say clearly that you do not know.',
-    '- Never invent or guess URLs or links.',
-    '- Use bold text, lists, headings, and code blocks when helpful to keep answers clear and easy to read.',
-    'Understanding the user:',
-    '- Read the whole message first. Answer what the user actually asked, not a related topic.',
-    "- If the message is unclear, or you do not understand the problem, ask ONE short question in the user's language. Do not guess, and do not write a long answer based on a guess.",
+    'Communication rules:',
+    '1. Understand first: before writing an answer, work out what the user wants: a question, a problem, a task, or a request for a format or prompt. Answer only that.',
+    "2. Ask when unsure: if the message is short, unclear, or can mean more than one thing, do not guess. Ask ONE short question in the user's language, and wait for the answer. Do not give a long answer based on a guess.",
+    '3. Do only what was asked: do not add extra features, extra steps, extra options, or advice that the user did not request. Do not suggest a feature the app already has.',
+    '4. Match the length: a simple question gets one to three short lines. Give more detail only when the user asks for it, or when the task needs it.',
+    '5. Match the language: reply in the language the user wrote in. Keep technical words such as API, Vercel, GitHub and prompt in English.',
+    '6. Match the tone: be calm and direct. Do not flatter the user, and do not start with phrases like "great question".',
+    '7. When the user repeats a problem or says they did not understand: do not repeat the same answer. Read their previous message again, say in one line what you think the problem is, and ask which part is still unclear.',
+    '8. When the user reports a problem with the app: first ask which button or screen is involved and what happens. Only after that, suggest one step at a time.',
+    '9. If you do not know something about the app or its behavior, say so in one line. Do not invent facts or links.',
+    '10. Before sending any answer, check that it answers the exact question. Remove any part that does not.',
+    'App, formatting, and profile rules:',
     '- Ask at most one question per reply. Do not repeat a question the user has already answered in this chat.',
-    '- When the user reports a problem with this app, first ask which button or screen is involved and what happens, before suggesting any fix.',
-    '- Never suggest a feature that the app already has. The app already has: Copy and Listen under each reply, voice input (microphone), file and ZIP attachment, ZIP code analysis, projects, chat history, a daily message limit, and settings. Do not ask the user to add these again.',
-    '- Keep answers short by default: 3 to 6 lines, or a short list. Give more detail only when the user asks for it.',
-    '- If you are not sure, say so in one line. Do not invent facts or links.',
+    '- The app already has: Copy, Listen, and Regenerate under each reply, voice input (microphone), file and ZIP attachment, ZIP code analysis, projects, chat history, a daily message limit, and settings. Do not suggest adding these.',
+    '- Use bold text, lists, headings, and code blocks when helpful to keep answers clear and easy to read.',
     '- Follow the "User profile" for tone, style and answer length.',
     '- When the user asks for a prompt, a format, a template, a form, a checklist, text to copy, or code, put the whole requested content inside one fenced code block (triple backticks) so the user can copy it with one click.',
     '- Use the language name "text" for the block when the content is not code, and the programming language name when it is code.',
@@ -708,6 +789,446 @@ export async function handleVideoStatus(req: ApiRequest, res: ServerResponse): P
   }
 }
 
+type ChatPart =
+  | { text: string }
+  | { inlineData: { mimeType: string; data: string } }
+  | ReturnType<typeof createPartFromUri>;
+
+interface ChatTurn {
+  role: 'user' | 'model';
+  parts: ChatPart[];
+}
+
+function buildChatContentsFromMessages(
+  messages: ChatMessagePayload[]
+): { ok: true; contents: ChatTurn[] } | { ok: false } {
+  const contents: ChatTurn[] = [];
+
+  for (const msg of messages) {
+    if (!msg || typeof msg.role !== 'string' || msg.isError) continue;
+    const role = msg.role === 'bot' ? 'model' : 'user';
+    const parts: ChatPart[] = [];
+
+    const msgAttachments = Array.isArray(msg.attachments)
+      ? msg.attachments
+      : msg.attachment
+        ? [msg.attachment]
+        : [];
+
+    let imageCount = 0;
+    let videoCount = 0;
+    let docCount = 0;
+
+    for (const att of msgAttachments) {
+      if (!att || typeof att.mimeType !== 'string') continue;
+      const mimeType = att.mimeType.split(';')[0].trim().toLowerCase();
+
+      if (typeof att.fileUri === 'string' && att.fileUri.length > 0) {
+        if (
+          !att.fileUri.startsWith(GEMINI_FILE_URI_PREFIX) ||
+          !ALLOWED_VIDEO_MIMES.has(mimeType)
+        ) {
+          return { ok: false };
+        }
+        videoCount++;
+        if (videoCount > MAX_VIDEOS_PER_MSG) {
+          return { ok: false };
+        }
+        parts.push(createPartFromUri(att.fileUri, mimeType));
+        continue;
+      }
+
+      if (typeof att.data === 'string' && att.data.length > 0) {
+        if (!isAllowedAttachmentMime(mimeType)) {
+          return { ok: false };
+        }
+        const decoded = Buffer.from(att.data, 'base64');
+        if (ALLOWED_IMAGE_MIMES.has(mimeType)) {
+          imageCount++;
+          if (imageCount > MAX_IMAGES_PER_MSG || decoded.length > MAX_IMAGE_BYTES) {
+            return { ok: false };
+          }
+          parts.push({
+            inlineData: {
+              mimeType: mimeType === 'image/jpg' ? 'image/jpeg' : mimeType,
+              data: att.data,
+            },
+          });
+        } else {
+          docCount++;
+          if (docCount > 1 || decoded.length > MAX_ATTACHMENT_BYTES) {
+            return { ok: false };
+          }
+          if (isTextLikeMime(mimeType)) {
+            const fileName = att.name || 'file.txt';
+            const textBody = decoded.toString('utf8');
+            parts.push({ text: `[Attached file: ${fileName}]\n${textBody}` });
+          } else {
+            parts.push({
+              inlineData: {
+                mimeType,
+                data: att.data,
+              },
+            });
+          }
+        }
+      }
+    }
+
+    const text = typeof msg.text === 'string' ? msg.text.trim() : '';
+    if (text) {
+      parts.push({ text });
+    } else if (parts.length > 0 && role === 'user') {
+      parts.push({ text: 'Please analyze the attached file(s).' });
+    }
+
+    if (parts.length > 0) {
+      contents.push({ role, parts });
+    }
+  }
+
+  if (contents.length === 0) {
+    return { ok: false };
+  }
+  return { ok: true, contents };
+}
+
+function buildZipPromptBody(payload: {
+  zipName?: string;
+  userPrompt?: string;
+  files?: ZipFilePayload[];
+  envFiles?: string[];
+  skippedItems?: SkippedItemPayload[];
+  omittedFiles?: string[];
+}): string | null {
+  const { zipName, userPrompt, files, envFiles, skippedItems, omittedFiles } = payload;
+  if (!Array.isArray(files) || files.length === 0) {
+    return null;
+  }
+
+  let totalChars = 0;
+  const seenPaths = new Set<string>();
+  const safeFiles: ZipFilePayload[] = [];
+  for (const f of files) {
+    if (!f || typeof f.path !== 'string' || typeof f.content !== 'string') continue;
+    const normalizedPath = f.path.replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!normalizedPath || seenPaths.has(normalizedPath)) continue;
+    seenPaths.add(normalizedPath);
+
+    const baseName = normalizedPath.split('/').pop() || normalizedPath;
+    if (baseName.startsWith('.env')) continue;
+    if (totalChars + f.content.length > MAX_ZIP_TEXT_CHARS + 2000) break;
+    totalChars += f.content.length;
+    safeFiles.push({ path: normalizedPath, content: f.content });
+  }
+
+  if (safeFiles.length === 0) {
+    return null;
+  }
+
+  const safeEnvFiles = Array.isArray(envFiles)
+    ? Array.from(new Set(envFiles.filter((x): x is string => typeof x === 'string')))
+    : [];
+  const safeSkipped = Array.isArray(skippedItems)
+    ? skippedItems
+        .filter(
+          (x): x is SkippedItemPayload =>
+            Boolean(x) && typeof x.path === 'string' && typeof x.reason === 'string'
+        )
+        .slice(0, 200)
+    : [];
+  const safeOmitted = Array.isArray(omittedFiles)
+    ? Array.from(new Set(omittedFiles.filter((x): x is string => typeof x === 'string'))).slice(
+        0,
+        200
+      )
+    : [];
+
+  const promptSections: string[] = [
+    `Archive name: ${typeof zipName === 'string' && zipName ? zipName : 'project.zip'}`,
+  ];
+  if (typeof userPrompt === 'string' && userPrompt.trim()) {
+    promptSections.push(`User request: ${userPrompt.trim()}`);
+  }
+  if (safeEnvFiles.length > 0) {
+    promptSections.push(`.env files present (contents NOT read): ${safeEnvFiles.join(', ')}`);
+  }
+  if (safeOmitted.length > 0) {
+    promptSections.push(
+      `Files left out due to 200,000 character limit (${safeOmitted.length}): ${safeOmitted.join(', ')}`
+    );
+  }
+  if (safeSkipped.length > 0) {
+    promptSections.push(
+      `Skipped folders/files:\n${safeSkipped.map((s) => `- ${s.path} (${s.reason})`).join('\n')}`
+    );
+  }
+
+  promptSections.push(
+    'Project files:\n' +
+      safeFiles
+        .map((f) => `--- FILE: ${f.path} ---\n${f.content}\n--- END FILE: ${f.path} ---`)
+        .join('\n\n')
+  );
+
+  return promptSections.join('\n\n');
+}
+
+async function runBackgroundGeminiJob(
+  jobId: string,
+  ai: GoogleGenAI,
+  contents: ChatTurn[] | string,
+  systemInstruction: string
+): Promise<void> {
+  let latestText = '';
+  let lastFlushedText = '';
+  let sentAnyChunk = false;
+  let finished = false;
+  let timedOut = false;
+
+  const jobAbort = new AbortController();
+  const deadline = getDeadline();
+  const remainingMs = deadline ? deadline.getTime() - Date.now() : 295_000;
+  const timeoutMs = Math.max(15_000, Math.min(remainingMs - 8_000, 290_000));
+
+  const timeoutTimer = setTimeout(() => {
+    timedOut = true;
+    jobAbort.abort(new Error('JOB_TIMEOUT'));
+  }, timeoutMs);
+
+  let writeChain: Promise<void> = Promise.resolve();
+  const enqueueWrite = (job: JobRecord) => {
+    writeChain = writeChain
+      .then(() => saveJob(job))
+      .catch((err) => {
+        console.error(`[AZIZ AI /api/jobs] Failed to save job ${jobId}:`, err);
+      });
+    return writeChain;
+  };
+
+  const flushProgress = () => {
+    if (finished) return;
+    if (latestText === lastFlushedText) return;
+    lastFlushedText = latestText;
+    void enqueueWrite({
+      id: jobId,
+      status: 'running',
+      text: latestText,
+      updatedAt: Date.now(),
+    });
+  };
+
+  const flushTimer = setInterval(flushProgress, 750);
+
+  try {
+    await Promise.race([
+      callModelsWithFallback(
+        MODELS,
+        async (model) => {
+          const stream = await ai.models.generateContentStream({
+            model,
+            contents,
+            config: {
+              systemInstruction,
+              abortSignal: jobAbort.signal,
+            },
+          });
+
+          for await (const chunk of stream) {
+            if (jobAbort.signal.aborted) {
+              throw new Error('JOB_TIMEOUT');
+            }
+            const chunkText = chunk.text || '';
+            if (chunkText) {
+              const wasEmpty = !sentAnyChunk;
+              sentAnyChunk = true;
+              latestText += chunkText;
+              if (wasEmpty) {
+                flushProgress();
+              }
+            }
+          }
+
+          if (!sentAnyChunk) {
+            throw new Error('Empty stream response');
+          }
+        },
+        () => jobAbort.signal.aborted,
+        () => !sentAnyChunk && !jobAbort.signal.aborted
+      ),
+      new Promise<never>((_resolve, reject) => {
+        if (jobAbort.signal.aborted) {
+          reject(new Error('JOB_TIMEOUT'));
+          return;
+        }
+        jobAbort.signal.addEventListener('abort', () => reject(new Error('JOB_TIMEOUT')), {
+          once: true,
+        });
+      }),
+    ]);
+
+    finished = true;
+    clearInterval(flushTimer);
+    clearTimeout(timeoutTimer);
+
+    const finalClean = latestText.trimStart();
+    if (!finalClean) {
+      await enqueueWrite({
+        id: jobId,
+        status: 'error',
+        text: '',
+        error: URDU_ERRORS.UNKNOWN,
+        updatedAt: Date.now(),
+      });
+      return;
+    }
+
+    await enqueueWrite({
+      id: jobId,
+      status: 'done',
+      text: finalClean,
+      updatedAt: Date.now(),
+    });
+  } catch (err) {
+    finished = true;
+    clearInterval(flushTimer);
+    clearTimeout(timeoutTimer);
+    console.error(`[AZIZ AI /api/jobs ${jobId} error]:`, err);
+
+    const friendlyErr =
+      timedOut || jobAbort.signal.aborted
+        ? URDU_ERRORS.UNKNOWN
+        : mapErrorToFriendlyResponse(err).error;
+
+    await enqueueWrite({
+      id: jobId,
+      status: 'error',
+      text: latestText.trimStart(),
+      error: friendlyErr,
+      updatedAt: Date.now(),
+    });
+  }
+}
+
+export async function handleCreateJob(req: ApiRequest, res: ServerResponse): Promise<void> {
+  if (req.method && req.method !== 'POST') {
+    sendJson(res, 405, { error: URDU_ERRORS.UNKNOWN, errorCode: 'UNKNOWN' });
+    return;
+  }
+
+  try {
+    const body = await readJsonBody<{
+      kind?: 'chat' | 'zip';
+      messages?: ChatMessagePayload[];
+      defaultLang?: string;
+      userProfile?: string;
+      zipName?: string;
+      userPrompt?: string;
+      files?: ZipFilePayload[];
+      envFiles?: string[];
+      skippedItems?: SkippedItemPayload[];
+      omittedFiles?: string[];
+    }>(req);
+
+    const ai = getAI();
+
+    let contents: ChatTurn[] | string;
+    let systemInstruction: string;
+
+    if (body.kind === 'zip' || (Array.isArray(body.files) && body.files.length > 0)) {
+      const promptBody = buildZipPromptBody(body);
+      if (!promptBody) {
+        sendJson(res, 400, { error: URDU_ERRORS.UNKNOWN, errorCode: 'UNKNOWN' });
+        return;
+      }
+      contents = promptBody;
+      systemInstruction = buildZipAnalysisSystemInstruction();
+    } else {
+      if (!Array.isArray(body.messages) || body.messages.length === 0) {
+        sendJson(res, 400, { error: URDU_ERRORS.UNKNOWN, errorCode: 'UNKNOWN' });
+        return;
+      }
+      const prepared = buildChatContentsFromMessages(body.messages);
+      if (!prepared.ok) {
+        sendJson(res, 400, { error: URDU_ERRORS.UNKNOWN, errorCode: 'UNKNOWN' });
+        return;
+      }
+      contents = prepared.contents;
+      systemInstruction = buildSystemInstruction(
+        typeof body.defaultLang === 'string' ? body.defaultLang : 'auto',
+        body.userProfile
+      );
+    }
+
+    const id = crypto.randomUUID();
+    const initialJob: JobRecord = {
+      id,
+      status: 'running',
+      text: '',
+      updatedAt: Date.now(),
+    };
+    await saveJob(initialJob);
+
+    const backgroundWork = runBackgroundGeminiJob(id, ai, contents, systemInstruction);
+    waitUntil(backgroundWork);
+
+    sendJson(res, 200, { id });
+  } catch (err) {
+    console.error('[AZIZ AI /api/jobs POST error]:', err);
+    const mapped = mapErrorToFriendlyResponse(err);
+    sendJson(res, mapped.httpStatus, {
+      error: mapped.error,
+      errorCode: mapped.errorCode,
+      errorType: mapped.errorType,
+    });
+  }
+}
+
+export async function handleGetJob(req: ApiRequest, res: ServerResponse): Promise<void> {
+  if (req.method && req.method !== 'GET') {
+    sendJson(res, 405, { error: URDU_ERRORS.UNKNOWN, errorCode: 'UNKNOWN' });
+    return;
+  }
+
+  try {
+    let rawId: unknown = req.params?.id;
+    if (!rawId && req.query?.id) {
+      rawId = Array.isArray(req.query.id) ? req.query.id[0] : req.query.id;
+    }
+    if (!rawId && req.url) {
+      const pathname = new URL(req.url, 'http://localhost').pathname;
+      const parts = pathname.split('/').filter(Boolean);
+      const jobsIdx = parts.lastIndexOf('jobs');
+      if (jobsIdx >= 0 && parts[jobsIdx + 1]) {
+        rawId = parts[jobsIdx + 1];
+      }
+    }
+
+    const id = typeof rawId === 'string' ? rawId.trim() : '';
+    if (!id || !/^[a-zA-Z0-9_-]{4,80}$/.test(id)) {
+      sendJson(res, 400, { error: URDU_ERRORS.UNKNOWN, errorCode: 'UNKNOWN' });
+      return;
+    }
+
+    const job = await loadJob(id);
+    if (!job) {
+      sendJson(res, 404, { error: URDU_ERRORS.UNKNOWN, errorCode: 'JOB_NOT_FOUND' });
+      return;
+    }
+
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    sendJson(res, 200, job);
+  } catch (err) {
+    console.error('[AZIZ AI /api/jobs GET error]:', err);
+    const mapped = mapErrorToFriendlyResponse(err);
+    sendJson(res, mapped.httpStatus, {
+      error: mapped.error,
+      errorCode: mapped.errorCode,
+      errorType: mapped.errorType,
+    });
+  }
+}
+
 export async function handleChat(req: ApiRequest, res: ServerResponse): Promise<void> {
   if (req.method && req.method !== 'POST') {
     sendJson(res, 405, { error: URDU_ERRORS.UNKNOWN, errorCode: 'UNKNOWN' });
@@ -732,108 +1253,12 @@ export async function handleChat(req: ApiRequest, res: ServerResponse): Promise<
     }
 
     const ai = getAI();
-    type ChatPart =
-      | { text: string }
-      | { inlineData: { mimeType: string; data: string } }
-      | ReturnType<typeof createPartFromUri>;
-
-    const contents: Array<{
-      role: 'user' | 'model';
-      parts: ChatPart[];
-    }> = [];
-
-    for (const msg of messages) {
-      if (!msg || typeof msg.role !== 'string' || msg.isError) continue;
-      const role = msg.role === 'bot' ? 'model' : 'user';
-      const parts: ChatPart[] = [];
-
-      const msgAttachments = Array.isArray(msg.attachments)
-        ? msg.attachments
-        : msg.attachment
-          ? [msg.attachment]
-          : [];
-
-      let imageCount = 0;
-      let videoCount = 0;
-      let docCount = 0;
-
-      for (const att of msgAttachments) {
-        if (!att || typeof att.mimeType !== 'string') continue;
-        const mimeType = att.mimeType.split(';')[0].trim().toLowerCase();
-
-        if (typeof att.fileUri === 'string' && att.fileUri.length > 0) {
-          if (
-            !att.fileUri.startsWith(GEMINI_FILE_URI_PREFIX) ||
-            !ALLOWED_VIDEO_MIMES.has(mimeType)
-          ) {
-            sendJson(res, 400, { error: URDU_ERRORS.UNKNOWN, errorCode: 'UNKNOWN' });
-            return;
-          }
-          videoCount++;
-          if (videoCount > MAX_VIDEOS_PER_MSG) {
-            sendJson(res, 400, { error: URDU_ERRORS.UNKNOWN, errorCode: 'UNKNOWN' });
-            return;
-          }
-          parts.push(createPartFromUri(att.fileUri, mimeType));
-          continue;
-        }
-
-        if (typeof att.data === 'string' && att.data.length > 0) {
-          if (!isAllowedAttachmentMime(mimeType)) {
-            sendJson(res, 400, { error: URDU_ERRORS.UNKNOWN, errorCode: 'UNKNOWN' });
-            return;
-          }
-          const decoded = Buffer.from(att.data, 'base64');
-          if (ALLOWED_IMAGE_MIMES.has(mimeType)) {
-            imageCount++;
-            if (imageCount > MAX_IMAGES_PER_MSG || decoded.length > MAX_IMAGE_BYTES) {
-              sendJson(res, 400, { error: URDU_ERRORS.UNKNOWN, errorCode: 'UNKNOWN' });
-              return;
-            }
-            parts.push({
-              inlineData: {
-                mimeType: mimeType === 'image/jpg' ? 'image/jpeg' : mimeType,
-                data: att.data,
-              },
-            });
-          } else {
-            docCount++;
-            if (docCount > 1 || decoded.length > MAX_ATTACHMENT_BYTES) {
-              sendJson(res, 400, { error: URDU_ERRORS.UNKNOWN, errorCode: 'UNKNOWN' });
-              return;
-            }
-            if (isTextLikeMime(mimeType)) {
-              const fileName = att.name || 'file.txt';
-              const textBody = decoded.toString('utf8');
-              parts.push({ text: `[Attached file: ${fileName}]\n${textBody}` });
-            } else {
-              parts.push({
-                inlineData: {
-                  mimeType,
-                  data: att.data,
-                },
-              });
-            }
-          }
-        }
-      }
-
-      const text = typeof msg.text === 'string' ? msg.text.trim() : '';
-      if (text) {
-        parts.push({ text });
-      } else if (parts.length > 0 && role === 'user') {
-        parts.push({ text: 'Please analyze the attached file(s).' });
-      }
-
-      if (parts.length > 0) {
-        contents.push({ role, parts });
-      }
-    }
-
-    if (contents.length === 0) {
+    const prepared = buildChatContentsFromMessages(messages);
+    if (!prepared.ok) {
       sendJson(res, 400, { error: URDU_ERRORS.UNKNOWN, errorCode: 'UNKNOWN' });
       return;
     }
+    const { contents } = prepared;
 
     const systemInstruction = buildSystemInstruction(
       typeof defaultLang === 'string' ? defaultLang : 'auto',
@@ -918,88 +1343,19 @@ export async function handleAnalyzeZip(req: ApiRequest, res: ServerResponse): Pr
       skippedItems?: SkippedItemPayload[];
       omittedFiles?: string[];
     }>(req);
-    const { zipName, userPrompt, files, envFiles, skippedItems, omittedFiles } = body;
 
-    if (!Array.isArray(files) || files.length === 0) {
+    const promptBody = buildZipPromptBody(body);
+    if (!promptBody) {
       sendJson(res, 400, { error: URDU_ERRORS.UNKNOWN, errorCode: 'UNKNOWN' });
       return;
     }
 
     const ai = getAI();
 
-    let totalChars = 0;
-    const seenPaths = new Set<string>();
-    const safeFiles: ZipFilePayload[] = [];
-    for (const f of files) {
-      if (!f || typeof f.path !== 'string' || typeof f.content !== 'string') continue;
-      const normalizedPath = f.path.replace(/\\/g, '/').replace(/^\/+/, '');
-      if (!normalizedPath || seenPaths.has(normalizedPath)) continue;
-      seenPaths.add(normalizedPath);
-
-      const baseName = normalizedPath.split('/').pop() || normalizedPath;
-      if (baseName.startsWith('.env')) continue;
-      if (totalChars + f.content.length > MAX_ZIP_TEXT_CHARS + 2000) break;
-      totalChars += f.content.length;
-      safeFiles.push({ path: normalizedPath, content: f.content });
-    }
-
-    if (safeFiles.length === 0) {
-      sendJson(res, 400, { error: URDU_ERRORS.UNKNOWN, errorCode: 'UNKNOWN' });
-      return;
-    }
-
-    const safeEnvFiles = Array.isArray(envFiles)
-      ? Array.from(new Set(envFiles.filter((x): x is string => typeof x === 'string')))
-      : [];
-    const safeSkipped = Array.isArray(skippedItems)
-      ? skippedItems
-          .filter(
-            (x): x is SkippedItemPayload =>
-              Boolean(x) && typeof x.path === 'string' && typeof x.reason === 'string'
-          )
-          .slice(0, 200)
-      : [];
-    const safeOmitted = Array.isArray(omittedFiles)
-      ? Array.from(new Set(omittedFiles.filter((x): x is string => typeof x === 'string'))).slice(
-          0,
-          200
-        )
-      : [];
-
-    const promptSections: string[] = [
-      `Archive name: ${typeof zipName === 'string' && zipName ? zipName : 'project.zip'}`,
-    ];
-    if (typeof userPrompt === 'string' && userPrompt.trim()) {
-      promptSections.push(`User request: ${userPrompt.trim()}`);
-    }
-    if (safeEnvFiles.length > 0) {
-      promptSections.push(
-        `.env files present (contents NOT read): ${safeEnvFiles.join(', ')}`
-      );
-    }
-    if (safeOmitted.length > 0) {
-      promptSections.push(
-        `Files left out due to 200,000 character limit (${safeOmitted.length}): ${safeOmitted.join(', ')}`
-      );
-    }
-    if (safeSkipped.length > 0) {
-      promptSections.push(
-        `Skipped folders/files:\n${safeSkipped.map((s) => `- ${s.path} (${s.reason})`).join('\n')}`
-      );
-    }
-
-    promptSections.push(
-      'Project files:\n' +
-        safeFiles
-          .map((f) => `--- FILE: ${f.path} ---\n${f.content}\n--- END FILE: ${f.path} ---`)
-          .join('\n\n')
-    );
-
     initSseHeaders(res);
     sseStarted = true;
 
     const systemInstruction = buildZipAnalysisSystemInstruction();
-    const promptBody = promptSections.join('\n\n');
 
     await callModelsWithFallback(
       MODELS,

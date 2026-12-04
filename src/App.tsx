@@ -22,20 +22,25 @@ import type {
   Attachment,
   ChatMessage,
   HomeChat,
+  PendingJob,
   Prefs,
   Project,
   ViewType,
 } from './types';
 import {
+  addPendingJob,
+  clearPendingJobs,
   clearSavedChats,
   dirOf,
   getMessagesLeft,
   incrementUsage,
   kv,
   loadLastOpen,
+  loadPendingJobs,
   loadSavedChats,
   loadSavedProjects,
   loadUserProfile,
+  removePendingJob,
   saveChatsSafe,
   saveLastOpen,
   saveProjectsSafe,
@@ -138,6 +143,35 @@ function resolveClientErrorMessage(
     return FRIENDLY_ERRORS.NETWORK_ERROR;
   }
   return FRIENDLY_ERRORS.UNKNOWN;
+}
+
+async function copyTextWithFallback(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fallback to hidden textarea + execCommand
+  }
+
+  try {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.top = '-9999px';
+    textarea.style.left = '-9999px';
+    textarea.style.opacity = '0';
+    document.body.appendChild(textarea);
+    textarea.select();
+    textarea.setSelectionRange(0, text.length);
+    const copied = document.execCommand('copy');
+    document.body.removeChild(textarea);
+    return Boolean(copied);
+  } catch {
+    return false;
+  }
 }
 
 function isZipFile(file: File): boolean {
@@ -342,7 +376,8 @@ export default function App() {
   const [inputText, setInputText] = useState('');
   const [pendingAttachments, setPendingAttachments] = useState<Attachment[]>([]);
   const [isPreparingFiles, setIsPreparingFiles] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [activeJobs, setActiveJobs] = useState<Array<{ jobId: string; chatKey: string }>>([]);
+  const [preparingChatKeys, setPreparingChatKeys] = useState<string[]>([]);
   const [messagesLeft, setMessagesLeft] = useState<number>(() => getMessagesLeft());
 
   const [collapsed, setCollapsed] = useState(false);
@@ -353,6 +388,7 @@ export default function App() {
 
   const [projectNameInput, setProjectNameInput] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [reactions, setReactions] = useState<Record<string, 'like' | 'dislike'>>({});
   const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
   const [isRecording, setIsRecording] = useState(false);
   const [isTranscribing, setIsTranscribing] = useState(false);
@@ -364,12 +400,18 @@ export default function App() {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
 
-  const chatAbortRef = useRef<AbortController | null>(null);
-  const streamTimersRef = useRef<number[]>([]);
-  const activeStreamFinishRef = useRef<(() => void) | null>(null);
+  const activePollsRef = useRef<Map<string, () => void>>(new Map());
+  const uploadAbortsRef = useRef<Set<AbortController>>(new Set());
   const pendingAttachmentsRef = useRef<Attachment[]>([]);
   pendingAttachmentsRef.current = pendingAttachments;
+  const currentViewingRef = useRef<{
+    view: ViewType;
+    activeHomeId: string | null;
+    arg: string | null;
+  }>({ view, activeHomeId, arg });
+  currentViewingRef.current = { view, activeHomeId, arg };
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
@@ -457,33 +499,31 @@ export default function App() {
     setSpeakingMsgId(null);
   }, []);
 
-  const stopStreams = useCallback(() => {
-    if (chatAbortRef.current) {
-      chatAbortRef.current.abort();
-      chatAbortRef.current = null;
+  const stopAllPollsAndUploads = useCallback(() => {
+    for (const cancel of activePollsRef.current.values()) {
+      cancel();
     }
-    streamTimersRef.current.forEach((id) => {
-      window.clearTimeout(id);
-      window.clearInterval(id);
-    });
-    streamTimersRef.current = [];
-    if (activeStreamFinishRef.current) {
-      const fn = activeStreamFinishRef.current;
-      activeStreamFinishRef.current = null;
-      fn();
+    activePollsRef.current.clear();
+    for (const ctrl of uploadAbortsRef.current) {
+      ctrl.abort();
     }
-    setBusy(false);
+    uploadAbortsRef.current.clear();
+    setActiveJobs([]);
+    setPreparingChatKeys([]);
   }, []);
 
   useEffect(() => {
     return () => {
-      stopStreams();
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      stopAllPollsAndUploads();
       stopAudio();
       if (mediaStreamRef.current) {
         mediaStreamRef.current.getTracks().forEach((t) => t.stop());
       }
     };
-  }, [stopStreams, stopAudio]);
+  }, [stopAllPollsAndUploads, stopAudio]);
 
   const activeProject = view === 'project' ? projects.find((p) => p.id === arg) || null : null;
   const activeHomeChat = activeHomeId ? homeChats.find((c) => c.id === activeHomeId) || null : null;
@@ -491,10 +531,20 @@ export default function App() {
     view === 'project' ? activeProject?.msgs || [] : activeHomeChat?.msgs || [];
 
   const isChatView = view === 'home' || view === 'project';
+  const currentChatKey =
+    view === 'project' && activeProject
+      ? `project:${activeProject.id}`
+      : view === 'home' && activeHomeId
+        ? `home:${activeHomeId}`
+        : null;
+  const isCurrentChatBusy = Boolean(
+    currentChatKey &&
+      (preparingChatKeys.includes(currentChatKey) ||
+        activeJobs.some((j) => j.chatKey === currentChatKey))
+  );
 
   const navigate = useCallback(
     (nextView: ViewType, nextArg: string | null = null) => {
-      stopStreams();
       stopAudio();
       if (nextView === 'project' && nextArg && !projects.some((p) => p.id === nextArg)) {
         setView('projects');
@@ -512,7 +562,20 @@ export default function App() {
         }
       });
     },
-    [projects, scrollDown, stopAudio, stopStreams]
+    [projects, scrollDown, stopAudio]
+  );
+
+  const scrollDownIfViewing = useCallback(
+    (targetView: 'home' | 'project', targetId: string) => {
+      const cur = currentViewingRef.current;
+      if (
+        (targetView === 'home' && cur.view === 'home' && cur.activeHomeId === targetId) ||
+        (targetView === 'project' && cur.view === 'project' && cur.arg === targetId)
+      ) {
+        scrollDown();
+      }
+    },
+    [scrollDown]
   );
 
   const updateActiveMessages = useCallback(
@@ -520,7 +583,8 @@ export default function App() {
       targetView: 'home' | 'project',
       targetId: string,
       updater: (msgs: ChatMessage[]) => ChatMessage[],
-      persist = false
+      persist = false,
+      fallbackTitle?: string
     ) => {
       if (targetView === 'project') {
         setProjects((prev) => {
@@ -532,15 +596,26 @@ export default function App() {
         });
       } else {
         setHomeChats((prev) => {
-          let next = prev.map((c) =>
-            c.id === targetId
-              ? {
-                  ...c,
-                  msgs: updater(c.msgs),
-                  time: persist ? Date.now() : c.time,
-                }
-              : c
-          );
+          const exists = prev.some((c) => c.id === targetId);
+          let next = exists
+            ? prev.map((c) =>
+                c.id === targetId
+                  ? {
+                      ...c,
+                      msgs: updater(c.msgs),
+                      time: persist ? Date.now() : c.time,
+                    }
+                  : c
+              )
+            : [
+                {
+                  id: targetId,
+                  title: fallbackTitle || 'New chat',
+                  msgs: updater([]),
+                  time: Date.now(),
+                },
+                ...prev,
+              ];
           if (persist) {
             next = [...next].sort((a, b) => b.time - a.time).slice(0, MAX_SAVED_CHATS);
             saveChatsSafe(next);
@@ -586,120 +661,48 @@ export default function App() {
     [activeHomeId, arg, scrollDown, toast, updateActiveMessages, view]
   );
 
-  const consumeSseResponse = useCallback(
-    async (
-      res: Response,
-      targetView: 'home' | 'project',
-      targetId: string,
-      botId: string,
-      signal: AbortSignal,
-      restoreOnFail?: ChatMessage
-    ) => {
-      const applyFailure = (friendlyErr: string) => {
-        if (restoreOnFail) {
-          const errBot: ChatMessage = {
-            id: uid(),
-            role: 'bot',
-            text: friendlyErr,
-            done: true,
-            isError: true,
-          };
-          updateActiveMessages(
-            targetView,
-            targetId,
-            (msgs) => {
-              const out: ChatMessage[] = [];
-              for (const m of msgs) {
-                if (m.id === botId) {
-                  out.push(restoreOnFail, errBot);
-                } else {
-                  out.push(m);
-                }
-              }
-              return out;
-            },
-            true
-          );
-        } else {
-          updateActiveMessages(
-            targetView,
-            targetId,
-            (msgs) =>
-              msgs.map((m) =>
-                m.id === botId
-                  ? { ...m, text: friendlyErr, done: true, isError: true, statusNote: undefined }
-                  : m
-              ),
-            true
-          );
-        }
-      };
+  const startJobPolling = useCallback(
+    (opts: {
+      jobId: string;
+      targetView: 'home' | 'project';
+      targetId: string;
+      botId: string;
+      chatTitle?: string;
+      restoreOnFail?: ChatMessage[];
+      allowImmediateDone?: boolean;
+    }) => {
+      if (activePollsRef.current.has(opts.jobId)) return;
 
-      if (!res.ok) {
-        const data = await safeReadJson<ApiErrorPayload>(res);
-        const friendlyErr = resolveClientErrorMessage(res, data, null);
-        applyFailure(friendlyErr);
-        setBusy(false);
-        return;
-      }
+      const chatKey = `${opts.targetView}:${opts.targetId}`;
+      setActiveJobs((prev) =>
+        prev.some((j) => j.jobId === opts.jobId) ? prev : [...prev, { jobId: opts.jobId, chatKey }]
+      );
 
-      const contentType = (res.headers.get('content-type') || '').toLowerCase();
-      if (contentType.includes('application/json')) {
-        const data = await safeReadJson<{
-          text?: string;
-          error?: string;
-          errorCode?: string;
-          errorType?: string;
-        }>(res);
+      let disposed = false;
+      let finalized = false;
+      let pollInFlight = false;
+      let isFirstPoll = Boolean(opts.allowImmediateDone);
+      let consecutiveFailures = 0;
 
-        if (data?.text?.trim()) {
-          incrementUsage();
-          setMessagesLeft(getMessagesLeft());
-          updateActiveMessages(
-            targetView,
-            targetId,
-            (msgs) =>
-              msgs.map((m) =>
-                m.id === botId
-                  ? {
-                      ...m,
-                      text: data.text!.trim(),
-                      done: true,
-                      isError: false,
-                      statusNote: undefined,
-                    }
-                  : m
-              ),
-            true
-          );
-          setBusy(false);
-          return;
-        }
-
-        const friendlyErr = resolveClientErrorMessage(res, data, null);
-        applyFailure(friendlyErr);
-        setBusy(false);
-        return;
-      }
-
-      if (!res.body) {
-        applyFailure(FRIENDLY_ERRORS.UNKNOWN);
-        setBusy(false);
-        return;
-      }
-
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let sseBuffer = '';
+      let queuedLength = 0;
       let rawPending = '';
       const wordQueue: string[] = [];
       let shownText = '';
-      let streamEnded = false;
-      let streamError: string | null = null;
-      let finalized = false;
+      let jobTerminal: { status: 'done' | 'error'; text: string; error?: string } | null = null;
 
-      const pushRawText = (chunkText: string) => {
-        rawPending += chunkText;
+      let pollTimer: number | null = null;
+      let wordTimer: number | null = null;
+
+      const upsertBotMessage = (msgs: ChatMessage[], botMsg: ChatMessage): ChatMessage[] => {
+        const exists = msgs.some((m) => m.id === opts.botId);
+        if (exists) {
+          return msgs.map((m) => (m.id === opts.botId ? botMsg : m));
+        }
+        return [...msgs, botMsg];
+      };
+
+      const pushRawText = (deltaText: string) => {
+        rawPending += deltaText;
         while (true) {
           const match = rawPending.match(/^(\S+\s+|\s+)/);
           if (!match) {
@@ -714,96 +717,238 @@ export default function App() {
         }
       };
 
-      const finishNow = (isAborted: boolean) => {
-        if (finalized) return;
-        finalized = true;
-        window.clearInterval(iv);
-        activeStreamFinishRef.current = null;
-
-        if (isAborted) {
-          updateActiveMessages(targetView, targetId, (msgs) => {
-            if (shownText) {
-              return msgs.map((m) =>
-                m.id === botId ? { ...m, text: shownText, done: true, statusNote: undefined } : m
-              );
-            }
-            if (restoreOnFail) {
-              return msgs.map((m) => (m.id === botId ? restoreOnFail : m));
-            }
-            return msgs.filter((m) => m.id !== botId);
-          });
-          setBusy(false);
-          return;
+      const stopNetworkPolling = () => {
+        if (pollTimer !== null) {
+          window.clearInterval(pollTimer);
+          pollTimer = null;
         }
-
-        if (rawPending) {
-          wordQueue.push(rawPending);
-          rawPending = '';
-        }
-        while (wordQueue.length > 0) {
-          shownText += wordQueue.shift() || '';
-        }
-
-        const finalClean = shownText.trimStart();
-
-        if (streamError) {
-          if (!finalClean) {
-            applyFailure(streamError);
-          } else {
-            const errBot: ChatMessage = {
-              id: uid(),
-              role: 'bot',
-              text: streamError,
-              done: true,
-              isError: true,
-            };
-            updateActiveMessages(
-              targetView,
-              targetId,
-              (msgs) => [
-                ...msgs.map((m) =>
-                  m.id === botId
-                    ? { ...m, text: finalClean, done: true, statusNote: undefined }
-                    : m
-                ),
-                errBot,
-              ],
-              true
-            );
-          }
-          setBusy(false);
-          window.requestAnimationFrame(scrollDown);
-          return;
-        }
-
-        if (!finalClean) {
-          applyFailure(FRIENDLY_ERRORS.UNKNOWN);
-          setBusy(false);
-          return;
-        }
-
-        incrementUsage();
-        setMessagesLeft(getMessagesLeft());
-        updateActiveMessages(
-          targetView,
-          targetId,
-          (msgs) =>
-            msgs.map((m) =>
-              m.id === botId
-                ? { ...m, text: finalClean, done: true, isError: false, statusNote: undefined }
-                : m
-            ),
-          true
-        );
-        setBusy(false);
-        window.requestAnimationFrame(scrollDown);
+        document.removeEventListener('visibilitychange', onVisibilityOrOnline);
+        window.removeEventListener('focus', onVisibilityOrOnline);
+        window.removeEventListener('online', onVisibilityOrOnline);
       };
 
-      const iv = window.setInterval(() => {
-        if (signal.aborted) {
-          finishNow(true);
-          return;
+      const cleanup = () => {
+        if (disposed) return;
+        disposed = true;
+        stopNetworkPolling();
+        if (wordTimer !== null) {
+          window.clearInterval(wordTimer);
+          wordTimer = null;
         }
+        activePollsRef.current.delete(opts.jobId);
+        setActiveJobs((prev) => prev.filter((j) => j.jobId !== opts.jobId));
+      };
+
+      const finalizeDone = (finalText: string) => {
+        if (finalized) return;
+        finalized = true;
+        cleanup();
+        incrementUsage();
+        setMessagesLeft(getMessagesLeft());
+        removePendingJob(opts.jobId);
+        updateActiveMessages(
+          opts.targetView,
+          opts.targetId,
+          (msgs) =>
+            upsertBotMessage(msgs, {
+              id: opts.botId,
+              role: 'bot',
+              text: finalText,
+              done: true,
+              isError: false,
+              statusNote: undefined,
+            }),
+          true,
+          opts.chatTitle
+        );
+        window.requestAnimationFrame(() => scrollDownIfViewing(opts.targetView, opts.targetId));
+      };
+
+      const finalizeError = (partialText: string, friendlyErr: string) => {
+        if (finalized) return;
+        finalized = true;
+        cleanup();
+        removePendingJob(opts.jobId);
+
+        if (opts.restoreOnFail && opts.restoreOnFail.length > 0 && !partialText) {
+          const errBot: ChatMessage = {
+            id: uid(),
+            role: 'bot',
+            text: friendlyErr,
+            done: true,
+            isError: true,
+          };
+          updateActiveMessages(
+            opts.targetView,
+            opts.targetId,
+            (msgs) => {
+              const out: ChatMessage[] = [];
+              let replaced = false;
+              for (const m of msgs) {
+                if (m.id === opts.botId) {
+                  out.push(...opts.restoreOnFail!, errBot);
+                  replaced = true;
+                } else {
+                  out.push(m);
+                }
+              }
+              return replaced ? out : [...msgs, ...opts.restoreOnFail!, errBot];
+            },
+            true,
+            opts.chatTitle
+          );
+        } else if (partialText) {
+          const errBot: ChatMessage = {
+            id: uid(),
+            role: 'bot',
+            text: friendlyErr,
+            done: true,
+            isError: true,
+          };
+          updateActiveMessages(
+            opts.targetView,
+            opts.targetId,
+            (msgs) => [
+              ...upsertBotMessage(msgs, {
+                id: opts.botId,
+                role: 'bot',
+                text: partialText,
+                done: true,
+                statusNote: undefined,
+              }),
+              errBot,
+            ],
+            true,
+            opts.chatTitle
+          );
+        } else {
+          updateActiveMessages(
+            opts.targetView,
+            opts.targetId,
+            (msgs) =>
+              upsertBotMessage(msgs, {
+                id: opts.botId,
+                role: 'bot',
+                text: friendlyErr,
+                done: true,
+                isError: true,
+                statusNote: undefined,
+              }),
+            true,
+            opts.chatTitle
+          );
+        }
+        window.requestAnimationFrame(() => scrollDownIfViewing(opts.targetView, opts.targetId));
+      };
+
+      const pollOnce = async () => {
+        if (disposed || finalized || pollInFlight || jobTerminal) return;
+        pollInFlight = true;
+        try {
+          const res = await fetch(`/api/jobs/${encodeURIComponent(opts.jobId)}`, {
+            method: 'GET',
+            cache: 'no-store',
+          });
+          if (disposed || finalized) return;
+
+          if (res.status === 404) {
+            finalizeError('', FRIENDLY_ERRORS.UNKNOWN);
+            return;
+          }
+
+          const data = await safeReadJson<{
+            id?: string;
+            status?: 'running' | 'done' | 'error';
+            text?: string;
+            error?: string;
+            errorCode?: string;
+            errorType?: string;
+          }>(res);
+
+          if (!res.ok) {
+            if (res.status >= 400 && res.status < 500) {
+              const friendlyErr = resolveClientErrorMessage(res, data, null);
+              finalizeError('', friendlyErr);
+              return;
+            }
+            consecutiveFailures += 1;
+            if (consecutiveFailures >= 30) {
+              finalizeError('', resolveClientErrorMessage(res, data, null));
+            }
+            return;
+          }
+
+          if (!data || !data.status) {
+            consecutiveFailures += 1;
+            if (consecutiveFailures >= 30) {
+              finalizeError('', FRIENDLY_ERRORS.UNKNOWN);
+            }
+            return;
+          }
+
+          consecutiveFailures = 0;
+          const serverText = typeof data.text === 'string' ? data.text : '';
+
+          if (isFirstPoll && (data.status === 'done' || data.status === 'error')) {
+            isFirstPoll = false;
+            const cleanText = serverText.trimStart();
+            if (data.status === 'done') {
+              if (cleanText) {
+                finalizeDone(cleanText);
+              } else {
+                finalizeError('', FRIENDLY_ERRORS.UNKNOWN);
+              }
+            } else {
+              finalizeError(cleanText, data.error || FRIENDLY_ERRORS.UNKNOWN);
+            }
+            return;
+          }
+          isFirstPoll = false;
+
+          if (serverText.length > queuedLength) {
+            const delta = serverText.slice(queuedLength);
+            queuedLength = serverText.length;
+            pushRawText(delta);
+          }
+
+          if (data.status === 'done') {
+            stopNetworkPolling();
+            if (rawPending) {
+              wordQueue.push(rawPending);
+              rawPending = '';
+            }
+            jobTerminal = { status: 'done', text: serverText };
+          } else if (data.status === 'error') {
+            stopNetworkPolling();
+            if (rawPending) {
+              wordQueue.push(rawPending);
+              rawPending = '';
+            }
+            jobTerminal = {
+              status: 'error',
+              text: serverText,
+              error: data.error || FRIENDLY_ERRORS.UNKNOWN,
+            };
+          }
+        } catch {
+          if (disposed || finalized) return;
+          consecutiveFailures += 1;
+          if (consecutiveFailures >= 60) {
+            finalizeError('', FRIENDLY_ERRORS.NETWORK_ERROR);
+          }
+        } finally {
+          pollInFlight = false;
+        }
+      };
+
+      function onVisibilityOrOnline() {
+        if (document.visibilityState === 'visible') {
+          void pollOnce();
+        }
+      }
+
+      wordTimer = window.setInterval(() => {
+        if (disposed || finalized) return;
         if (wordQueue.length > 0) {
           const takeCount = wordQueue.length > 40 ? 3 : wordQueue.length > 15 ? 2 : 1;
           for (let i = 0; i < takeCount && wordQueue.length > 0; i++) {
@@ -811,89 +956,108 @@ export default function App() {
           }
           const displayText = shownText.trimStart();
           if (displayText) {
-            updateActiveMessages(targetView, targetId, (msgs) =>
-              msgs.map((m) =>
-                m.id === botId ? { ...m, text: displayText, statusNote: undefined } : m
-              )
+            updateActiveMessages(
+              opts.targetView,
+              opts.targetId,
+              (msgs) =>
+                upsertBotMessage(msgs, {
+                  id: opts.botId,
+                  role: 'bot',
+                  text: displayText,
+                  done: false,
+                  statusNote: undefined,
+                }),
+              false,
+              opts.chatTitle
             );
-            scrollDown();
+            scrollDownIfViewing(opts.targetView, opts.targetId);
           }
-        } else if (streamEnded) {
-          finishNow(false);
+        } else if (jobTerminal) {
+          if (rawPending) {
+            shownText += rawPending;
+            rawPending = '';
+          }
+          const finalClean = (jobTerminal.text || shownText).trimStart();
+          if (jobTerminal.status === 'done') {
+            if (finalClean) {
+              finalizeDone(finalClean);
+            } else {
+              finalizeError('', FRIENDLY_ERRORS.UNKNOWN);
+            }
+          } else {
+            finalizeError(finalClean, jobTerminal.error || FRIENDLY_ERRORS.UNKNOWN);
+          }
         }
       }, 24);
 
-      streamTimersRef.current.push(iv);
-      activeStreamFinishRef.current = () => finishNow(true);
-
-      const processFrame = (frame: string) => {
-        const lines = frame.split(/\r?\n/);
-        let eventName = 'message';
-        const dataLines: string[] = [];
-        for (const line of lines) {
-          if (!line || line.startsWith(':')) continue;
-          if (line.startsWith('event:')) {
-            eventName = line.slice(6).trim();
-          } else if (line.startsWith('data:')) {
-            dataLines.push(line.slice(5).trimStart());
-          }
-        }
-        if (dataLines.length === 0) return;
-        const rawJson = dataLines.join('\n');
-        let parsed: { text?: string; error?: string; errorCode?: string } | null = null;
-        try {
-          parsed = JSON.parse(rawJson) as { text?: string; error?: string; errorCode?: string };
-        } catch {
-          return;
-        }
-
-        if (eventName === 'chunk' && typeof parsed.text === 'string' && parsed.text) {
-          pushRawText(parsed.text);
-        } else if (eventName === 'error') {
-          streamError = resolveClientErrorMessage(null, parsed, null);
-          streamEnded = true;
-        } else if (eventName === 'done') {
-          streamEnded = true;
-        }
-      };
-
-      try {
-        while (true) {
-          const { value, done } = await reader.read();
-          if (signal.aborted) {
-            finishNow(true);
-            return;
-          }
-          if (done) break;
-          sseBuffer += decoder.decode(value, { stream: true });
-          const frames = sseBuffer.split(/\r?\n\r?\n/);
-          sseBuffer = frames.pop() || '';
-          for (const frame of frames) {
-            processFrame(frame);
-          }
-        }
-        if (sseBuffer.trim()) {
-          processFrame(sseBuffer);
-        }
-        if (rawPending) {
-          wordQueue.push(rawPending);
-          rawPending = '';
-        }
-        streamEnded = true;
-      } catch (err) {
-        if ((err as Error)?.name === 'AbortError' || signal.aborted) {
-          finishNow(true);
-          return;
-        }
-        streamError = resolveClientErrorMessage(null, null, err);
-        streamEnded = true;
-      }
+      activePollsRef.current.set(opts.jobId, cleanup);
+      document.addEventListener('visibilitychange', onVisibilityOrOnline);
+      window.addEventListener('focus', onVisibilityOrOnline);
+      window.addEventListener('online', onVisibilityOrOnline);
+      pollTimer = window.setInterval(() => {
+        void pollOnce();
+      }, 1000);
+      void pollOnce();
     },
-    [scrollDown, updateActiveMessages]
+    [scrollDownIfViewing, updateActiveMessages]
   );
 
+  useEffect(() => {
+    const pendingJobs: PendingJob[] = loadPendingJobs();
+    if (pendingJobs.length === 0) return;
+
+    const currentProjects = loadSavedProjects();
+    const currentChats = loadSavedChats();
+
+    for (const job of pendingJobs) {
+      if (job.view === 'project' && !currentProjects.some((p) => p.id === job.chatId)) {
+        removePendingJob(job.jobId);
+        continue;
+      }
+
+      if (job.view === 'home' && !currentChats.some((c) => c.id === job.chatId)) {
+        // Still poll the job so its finished reply gets attached cleanly
+      }
+
+      updateActiveMessages(
+        job.view,
+        job.chatId,
+        (msgs) => {
+          if (msgs.some((m) => m.id === job.botMsgId)) return msgs;
+          return [
+            ...msgs,
+            {
+              id: job.botMsgId,
+              role: 'bot',
+              text: '',
+              done: false,
+            },
+          ];
+        },
+        false,
+        job.chatTitle
+      );
+
+      startJobPolling({
+        jobId: job.jobId,
+        targetView: job.view,
+        targetId: job.chatId,
+        botId: job.botMsgId,
+        chatTitle: job.chatTitle,
+        allowImmediateDone: true,
+      });
+    }
+
+    return () => {
+      for (const cancel of activePollsRef.current.values()) {
+        cancel();
+      }
+      activePollsRef.current.clear();
+    };
+  }, [startJobPolling, updateActiveMessages]);
+
   const handleSend = async () => {
-    if (busy || isPreparingFiles) return;
+    if (isCurrentChatBusy || isPreparingFiles) return;
     const text = inputText.trim();
     const attachmentsToSend = pendingAttachments;
 
@@ -909,6 +1073,10 @@ export default function App() {
 
     const targetView: 'home' | 'project' = view === 'project' && activeProject ? 'project' : 'home';
     let targetId = targetView === 'project' && activeProject ? activeProject.id : activeHomeId;
+    let chatTitle =
+      targetView === 'project'
+        ? activeProject?.name || 'Projects'
+        : activeHomeChat?.title || (text || attachmentsToSend[0]?.name || 'New chat').slice(0, 40);
     let existingMsgs: ChatMessage[] = activeMsgs;
 
     if (targetView !== 'project' && view !== 'home') {
@@ -918,13 +1086,18 @@ export default function App() {
     if (targetView === 'home' && !targetId) {
       const newChatId = uid();
       targetId = newChatId;
-      const title = (text || attachmentsToSend[0]?.name || 'New chat').slice(0, 40);
+      chatTitle = (text || attachmentsToSend[0]?.name || 'New chat').slice(0, 40);
       setActiveHomeId(newChatId);
-      setHomeChats((prev) => [{ id: newChatId, title, msgs: [], time: Date.now() }, ...prev]);
+      setHomeChats((prev) => [{ id: newChatId, title: chatTitle, msgs: [], time: Date.now() }, ...prev]);
       existingMsgs = [];
     }
 
     if (!targetId) return;
+
+    const chatKey = `${targetView}:${targetId}`;
+    if (preparingChatKeys.includes(chatKey) || activeJobs.some((j) => j.chatKey === chatKey)) {
+      return;
+    }
 
     const zipAttachment =
       attachmentsToSend.length === 1 && attachmentsToSend[0].isZip && attachmentsToSend[0].file
@@ -965,15 +1138,26 @@ export default function App() {
     };
 
     let currentUserMsg = userMsg;
-    updateActiveMessages(targetView, targetId, (msgs) => [...msgs, userMsg, botPlaceholder]);
+    updateActiveMessages(
+      targetView,
+      targetId,
+      (msgs) => [...msgs, userMsg, botPlaceholder],
+      false,
+      chatTitle
+    );
 
     setInputText('');
     setPendingAttachments([]);
-    setBusy(true);
+    setPreparingChatKeys((prev) => (prev.includes(chatKey) ? prev : [...prev, chatKey]));
     window.requestAnimationFrame(scrollDown);
 
     const controller = new AbortController();
-    chatAbortRef.current = controller;
+    uploadAbortsRef.current.add(controller);
+
+    const finishPreparing = () => {
+      uploadAbortsRef.current.delete(controller);
+      setPreparingChatKeys((prev) => prev.filter((k) => k !== chatKey));
+    };
 
     if (isZip && zipAttachment?.file) {
       let extracted;
@@ -995,17 +1179,16 @@ export default function App() {
                   }
                 : m
             ),
-          true
+          true,
+          chatTitle
         );
-        setBusy(false);
-        if (chatAbortRef.current === controller) {
-          chatAbortRef.current = null;
-        }
+        finishPreparing();
         return;
       }
 
       if (controller.signal.aborted) {
         updateActiveMessages(targetView, targetId, (msgs) => msgs.filter((m) => m.id !== botId));
+        finishPreparing();
         return;
       }
 
@@ -1025,21 +1208,20 @@ export default function App() {
                   }
                 : m
             ),
-          true
+          true,
+          chatTitle
         );
-        setBusy(false);
-        if (chatAbortRef.current === controller) {
-          chatAbortRef.current = null;
-        }
+        finishPreparing();
         return;
       }
 
       try {
-        const res = await fetch('/api/analyze-zip', {
+        const res = await fetch('/api/jobs', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           signal: controller.signal,
           body: JSON.stringify({
+            kind: 'zip',
             zipName: extracted.zipName,
             userPrompt: text,
             files: extracted.files,
@@ -1049,7 +1231,46 @@ export default function App() {
           }),
         });
 
-        await consumeSseResponse(res, targetView, targetId, botId, controller.signal);
+        const data = await safeReadJson<{
+          id?: string;
+          error?: string;
+          errorCode?: string;
+          errorType?: string;
+        }>(res);
+
+        if (!res.ok || !data?.id) {
+          const friendlyErr = resolveClientErrorMessage(res, data, null);
+          updateActiveMessages(
+            targetView,
+            targetId,
+            (msgs) =>
+              msgs.map((m) =>
+                m.id === botId
+                  ? { ...m, text: friendlyErr, done: true, isError: true, statusNote: undefined }
+                  : m
+              ),
+            true,
+            chatTitle
+          );
+          return;
+        }
+
+        addPendingJob({
+          jobId: data.id,
+          chatId: targetId,
+          view: targetView,
+          botMsgId: botId,
+          chatTitle,
+          createdAt: Date.now(),
+        });
+        updateActiveMessages(targetView, targetId, (msgs) => msgs, true, chatTitle);
+        startJobPolling({
+          jobId: data.id,
+          targetView,
+          targetId,
+          botId,
+          chatTitle,
+        });
       } catch (err) {
         if ((err as Error)?.name === 'AbortError') {
           updateActiveMessages(targetView, targetId, (msgs) => msgs.filter((m) => m.id !== botId));
@@ -1065,13 +1286,11 @@ export default function App() {
                 ? { ...m, text: friendlyErr, done: true, isError: true, statusNote: undefined }
                 : m
             ),
-          true
+          true,
+          chatTitle
         );
-        setBusy(false);
       } finally {
-        if (chatAbortRef.current === controller) {
-          chatAbortRef.current = null;
-        }
+        finishPreparing();
       }
       return;
     }
@@ -1120,12 +1339,10 @@ export default function App() {
                     ? { ...m, text: friendlyErr, done: true, isError: true, statusNote: undefined }
                     : m
                 ),
-              true
+              true,
+              chatTitle
             );
-            setBusy(false);
-            if (chatAbortRef.current === controller) {
-              chatAbortRef.current = null;
-            }
+            finishPreparing();
             return;
           }
 
@@ -1151,12 +1368,10 @@ export default function App() {
                     ? { ...m, text: friendlyErr, done: true, isError: true, statusNote: undefined }
                     : m
                 ),
-              true
+              true,
+              chatTitle
             );
-            setBusy(false);
-            if (chatAbortRef.current === controller) {
-              chatAbortRef.current = null;
-            }
+            finishPreparing();
             return;
           }
 
@@ -1218,12 +1433,10 @@ export default function App() {
                           }
                         : m
                     ),
-                  true
+                  true,
+                  chatTitle
                 );
-                setBusy(false);
-                if (chatAbortRef.current === controller) {
-                  chatAbortRef.current = null;
-                }
+                finishPreparing();
                 return;
               }
 
@@ -1254,12 +1467,10 @@ export default function App() {
                           }
                         : m
                     ),
-                  true
+                  true,
+                  chatTitle
                 );
-                setBusy(false);
-                if (chatAbortRef.current === controller) {
-                  chatAbortRef.current = null;
-                }
+                finishPreparing();
                 return;
               }
 
@@ -1279,12 +1490,10 @@ export default function App() {
                           }
                         : m
                     ),
-                  true
+                  true,
+                  chatTitle
                 );
-                setBusy(false);
-                if (chatAbortRef.current === controller) {
-                  chatAbortRef.current = null;
-                }
+                finishPreparing();
                 return;
               }
 
@@ -1314,12 +1523,10 @@ export default function App() {
                       }
                     : m
                 ),
-              true
+              true,
+              chatTitle
             );
-            setBusy(false);
-            if (chatAbortRef.current === controller) {
-              chatAbortRef.current = null;
-            }
+            finishPreparing();
             return;
           }
         }
@@ -1352,6 +1559,7 @@ export default function App() {
       } catch (err) {
         if ((err as Error)?.name === 'AbortError') {
           updateActiveMessages(targetView, targetId, (msgs) => msgs.filter((m) => m.id !== botId));
+          finishPreparing();
           return;
         }
         const friendlyErr = resolveClientErrorMessage(null, null, err);
@@ -1364,12 +1572,10 @@ export default function App() {
                 ? { ...m, text: friendlyErr, done: true, isError: true, statusNote: undefined }
                 : m
             ),
-          true
+          true,
+          chatTitle
         );
-        setBusy(false);
-        if (chatAbortRef.current === controller) {
-          chatAbortRef.current = null;
-        }
+        finishPreparing();
         return;
       }
     }
@@ -1419,14 +1625,53 @@ export default function App() {
     const conversationForApi = [...existingMsgs, currentUserMsg];
 
     try {
-      const res = await fetch('/api/chat', {
+      const res = await fetch('/api/jobs', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
         body: buildChatRequestBody(conversationForApi),
       });
 
-      await consumeSseResponse(res, targetView, targetId, botId, controller.signal);
+      const data = await safeReadJson<{
+        id?: string;
+        error?: string;
+        errorCode?: string;
+        errorType?: string;
+      }>(res);
+
+      if (!res.ok || !data?.id) {
+        const friendlyErr = resolveClientErrorMessage(res, data, null);
+        updateActiveMessages(
+          targetView,
+          targetId,
+          (msgs) =>
+            msgs.map((m) =>
+              m.id === botId
+                ? { ...m, text: friendlyErr, done: true, isError: true, statusNote: undefined }
+                : m
+            ),
+          true,
+          chatTitle
+        );
+        return;
+      }
+
+      addPendingJob({
+        jobId: data.id,
+        chatId: targetId,
+        view: targetView,
+        botMsgId: botId,
+        chatTitle,
+        createdAt: Date.now(),
+      });
+      updateActiveMessages(targetView, targetId, (msgs) => msgs, true, chatTitle);
+      startJobPolling({
+        jobId: data.id,
+        targetView,
+        targetId,
+        botId,
+        chatTitle,
+      });
     } catch (err) {
       if ((err as Error)?.name === 'AbortError') {
         updateActiveMessages(targetView, targetId, (msgs) => msgs.filter((m) => m.id !== botId));
@@ -1442,18 +1687,16 @@ export default function App() {
               ? { ...m, text: friendlyErr, done: true, isError: true, statusNote: undefined }
               : m
           ),
-        true
+        true,
+        chatTitle
       );
-      setBusy(false);
     } finally {
-      if (chatAbortRef.current === controller) {
-        chatAbortRef.current = null;
-      }
+      finishPreparing();
     }
   };
 
   const handleRegenerate = async (targetBot: ChatMessage) => {
-    if (busy || isPreparingFiles) return;
+    if (isCurrentChatBusy || isPreparingFiles) return;
     if (DAILY_LIMIT_ENABLED && getMessagesLeft() <= 0) {
       setMessagesLeft(0);
       return;
@@ -1463,13 +1706,25 @@ export default function App() {
     const targetId = targetView === 'project' && activeProject ? activeProject.id : activeHomeId;
     if (!targetId) return;
 
+    const chatTitle =
+      targetView === 'project' ? activeProject?.name || 'Projects' : activeHomeChat?.title || 'AZIZ AI';
+
     const botIdx = activeMsgs.findIndex((msg) => msg.id === targetBot.id);
-    if (botIdx <= 0 || activeMsgs[botIdx - 1]?.role !== 'user') return;
+    if (botIdx <= 0) return;
+
+    let userIdx = -1;
+    for (let i = botIdx - 1; i >= 0; i--) {
+      if (activeMsgs[i]?.role === 'user') {
+        userIdx = i;
+        break;
+      }
+    }
+    if (userIdx < 0) return;
 
     stopAudio();
 
-    const conversationForApi = activeMsgs.slice(0, botIdx);
-    const previousReply = activeMsgs[botIdx];
+    const conversationForApi = activeMsgs.slice(0, userIdx + 1);
+    const previousTail = activeMsgs.slice(botIdx);
     const newBotId = uid();
     const botPlaceholder: ChatMessage = {
       id: newBotId,
@@ -1477,16 +1732,23 @@ export default function App() {
       text: '',
       done: false,
     };
+    const chatKey = `${targetView}:${targetId}`;
 
-    updateActiveMessages(targetView, targetId, () => [...conversationForApi, botPlaceholder]);
-    setBusy(true);
+    updateActiveMessages(
+      targetView,
+      targetId,
+      () => [...conversationForApi, botPlaceholder],
+      false,
+      chatTitle
+    );
+    setPreparingChatKeys((prev) => (prev.includes(chatKey) ? prev : [...prev, chatKey]));
     window.requestAnimationFrame(scrollDown);
 
     const controller = new AbortController();
-    chatAbortRef.current = controller;
+    uploadAbortsRef.current.add(controller);
 
     try {
-      const res = await fetch('/api/chat', {
+      const res = await fetch('/api/jobs', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
@@ -1532,19 +1794,72 @@ export default function App() {
         }),
       });
 
-      await consumeSseResponse(
-        res,
+      const data = await safeReadJson<{
+        id?: string;
+        error?: string;
+        errorCode?: string;
+        errorType?: string;
+      }>(res);
+
+      if (!res.ok || !data?.id) {
+        const friendlyErr = resolveClientErrorMessage(res, data, null);
+        const errBot: ChatMessage = {
+          id: uid(),
+          role: 'bot',
+          text: friendlyErr,
+          done: true,
+          isError: true,
+        };
+        updateActiveMessages(
+          targetView,
+          targetId,
+          (msgs) => {
+            const out: ChatMessage[] = [];
+            for (const m of msgs) {
+              if (m.id === newBotId) {
+                out.push(...previousTail, errBot);
+              } else {
+                out.push(m);
+              }
+            }
+            return out;
+          },
+          true,
+          chatTitle
+        );
+        return;
+      }
+
+      addPendingJob({
+        jobId: data.id,
+        chatId: targetId,
+        view: targetView,
+        botMsgId: newBotId,
+        chatTitle,
+        createdAt: Date.now(),
+      });
+      updateActiveMessages(targetView, targetId, (msgs) => msgs, true, chatTitle);
+      startJobPolling({
+        jobId: data.id,
         targetView,
         targetId,
-        newBotId,
-        controller.signal,
-        previousReply
-      );
+        botId: newBotId,
+        chatTitle,
+        restoreOnFail: previousTail,
+      });
     } catch (err) {
       if ((err as Error)?.name === 'AbortError') {
-        updateActiveMessages(targetView, targetId, (msgs) =>
-          msgs.map((m) => (m.id === newBotId ? previousReply : m))
-        );
+        updateActiveMessages(targetView, targetId, (msgs) => {
+          const out: ChatMessage[] = [];
+          for (const m of msgs) {
+            if (m.id === newBotId) {
+              out.push(...previousTail);
+            } else {
+              out.push(m);
+            }
+          }
+          return out;
+        });
         return;
       }
       const friendlyErr = resolveClientErrorMessage(null, null, err);
@@ -1562,38 +1877,65 @@ export default function App() {
           const out: ChatMessage[] = [];
           for (const m of msgs) {
             if (m.id === newBotId) {
-              out.push(previousReply, errBot);
+              out.push(...previousTail, errBot);
             } else {
               out.push(m);
             }
           }
           return out;
         },
-        true
+        true,
+        chatTitle
       );
-      setBusy(false);
     } finally {
-      if (chatAbortRef.current === controller) {
-        chatAbortRef.current = null;
-      }
+      uploadAbortsRef.current.delete(controller);
+      setPreparingChatKeys((prev) => prev.filter((k) => k !== chatKey));
     }
   };
 
   const handleCopy = async (m: ChatMessage) => {
-    if (!navigator.clipboard) {
+    const ok = await copyTextWithFallback(m.text);
+    if (!ok) {
       toast('Copy is not available');
       return;
     }
-    try {
-      await navigator.clipboard.writeText(m.text);
-      setCopiedId(m.id);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    setCopiedId(m.id);
+    toast('Copied');
+    copyTimerRef.current = window.setTimeout(() => {
+      setCopiedId((cur) => (cur === m.id ? null : cur));
+      copyTimerRef.current = null;
+    }, 2000);
+  };
+
+  const handleShareReply = async (m: ChatMessage) => {
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      try {
+        await navigator.share({ text: m.text });
+        return;
+      } catch (err) {
+        if ((err as Error)?.name === 'AbortError') return;
+      }
+    }
+    const ok = await copyTextWithFallback(m.text);
+    if (ok) {
       toast('Copied');
-      window.setTimeout(() => {
-        setCopiedId((cur) => (cur === m.id ? null : cur));
-      }, 1500);
-    } catch {
+    } else {
       toast('Copy is not available');
     }
+  };
+
+  const handleToggleReaction = (msgId: string, kind: 'like' | 'dislike') => {
+    setReactions((prev) => {
+      if (prev[msgId] === kind) {
+        const next = { ...prev };
+        delete next[msgId];
+        return next;
+      }
+      return { ...prev, [msgId]: kind };
+    });
   };
 
   const speakWithBrowserFallback = useCallback(
@@ -2012,7 +2354,6 @@ export default function App() {
   };
 
   const handleNewChat = () => {
-    stopStreams();
     stopAudio();
     setActiveHomeId(null);
     navigate('home');
@@ -2040,7 +2381,8 @@ export default function App() {
   };
 
   const handleClearAllChats = () => {
-    stopStreams();
+    stopAllPollsAndUploads();
+    clearPendingJobs();
     stopAudio();
     setHomeChats([]);
     setActiveHomeId(null);
@@ -2088,16 +2430,6 @@ export default function App() {
             : PAGES[arg || 'help']?.[0] || 'AZIZ AI';
 
   const activeNavKey = view === 'project' ? 'projects' : view === 'page' ? arg : view;
-
-  let regenerableBotId: string | null = null;
-  for (let i = activeMsgs.length - 1; i >= 1; i--) {
-    const candidate = activeMsgs[i];
-    if (candidate.role !== 'bot') break;
-    if (activeMsgs[i - 1]?.role === 'user') {
-      regenerableBotId = candidate.id;
-      break;
-    }
-  }
 
   return (
     <div className={`app${collapsed ? ' collapsed' : ''}`} id="app">
@@ -2230,7 +2562,7 @@ export default function App() {
               )}
 
               <div className="msgs" id="msgs">
-                {activeMsgs.map((m) =>
+                {activeMsgs.map((m, msgIdx) =>
                   m.role === 'user' ? (
                     <div className="msg user" key={m.id}>
                       <div className="bubble" dir={dirOf(m.text)}>
@@ -2279,36 +2611,64 @@ export default function App() {
                             <FormattedText text={m.text} showCaret={!m.done} />
                           </div>
                         )}
-                        <div className={`acts${m.done ? ' show' : ''}`}>
+                        <div className={`acts${m.done ? ' show' : ''}`} dir="ltr">
                           {m.done && (
                             <>
-                              <button className="act" onClick={() => handleCopy(m)}>
-                                <Icon name="copy" />
-                                {copiedId === m.id ? 'Copied' : 'Copy'}
+                              <button
+                                className="act"
+                                aria-label="Copy"
+                                title="Copy"
+                                onClick={() => handleCopy(m)}
+                              >
+                                <Icon name={copiedId === m.id ? 'check' : 'copy'} />
+                              </button>
+                              <button
+                                className="act"
+                                aria-label="Share"
+                                title="Share"
+                                onClick={() => handleShareReply(m)}
+                              >
+                                <Icon name="share-box" />
                               </button>
                               <button
                                 className={`act${speakingMsgId === m.id ? ' on' : ''}`}
+                                aria-label={speakingMsgId === m.id ? 'Stop' : 'Listen'}
+                                title={speakingMsgId === m.id ? 'Stop' : 'Listen'}
                                 onClick={() => handleListen(m)}
                               >
-                                <Icon name="speak" />
-                                Listen
-                                <span className="wave">
-                                  <i />
-                                  <i />
-                                  <i />
-                                  <i />
-                                </span>
+                                <Icon name={speakingMsgId === m.id ? 'stop' : 'play'} />
                               </button>
-                              {m.id === regenerableBotId && (
-                                <button
-                                  className="act"
-                                  disabled={busy || isPreparingFiles}
-                                  onClick={() => handleRegenerate(m)}
-                                >
-                                  <Icon name="refresh" />
-                                  Regenerate
-                                </button>
-                              )}
+                              <button
+                                className="act"
+                                aria-label="Like"
+                                title="Like"
+                                aria-pressed={reactions[m.id] === 'like'}
+                                onClick={() => handleToggleReaction(m.id, 'like')}
+                              >
+                                <Icon name="thumbs-up" filled={reactions[m.id] === 'like'} />
+                              </button>
+                              <button
+                                className="act"
+                                aria-label="Dislike"
+                                title="Dislike"
+                                aria-pressed={reactions[m.id] === 'dislike'}
+                                onClick={() => handleToggleReaction(m.id, 'dislike')}
+                              >
+                                <Icon name="thumbs-down" filled={reactions[m.id] === 'dislike'} />
+                              </button>
+                              <button
+                                className="act"
+                                aria-label="Regenerate"
+                                title="Regenerate"
+                                disabled={
+                                  isCurrentChatBusy ||
+                                  isPreparingFiles ||
+                                  !activeMsgs.slice(0, msgIdx).some((prev) => prev.role === 'user')
+                                }
+                                onClick={() => handleRegenerate(m)}
+                              >
+                                <Icon name="refresh" />
+                              </button>
                             </>
                           )}
                         </div>
@@ -2539,7 +2899,7 @@ export default function App() {
                 className="tbtn"
                 id="attach"
                 aria-label="Attach file"
-                disabled={busy || isPreparingFiles}
+                disabled={isCurrentChatBusy || isPreparingFiles}
                 onClick={() => fileInputRef.current?.click()}
               >
                 <Icon name="plus" />
@@ -2578,7 +2938,11 @@ export default function App() {
                 className="send"
                 id="send"
                 aria-label="Send message"
-                disabled={busy || isPreparingFiles || (DAILY_LIMIT_ENABLED && messagesLeft <= 0)}
+                disabled={
+                  isCurrentChatBusy ||
+                  isPreparingFiles ||
+                  (DAILY_LIMIT_ENABLED && messagesLeft <= 0)
+                }
                 onClick={handleSend}
               >
                 <Icon name="up" />
