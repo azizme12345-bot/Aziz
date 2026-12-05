@@ -11,36 +11,33 @@ import {
   MAX_IMAGES_PER_MSG,
   MAX_IMAGE_BYTES,
   MAX_IMAGE_SIDE,
+  MAX_CONTEXT_MESSAGES,
   MAX_SAVED_CHATS,
   MAX_USER_PROFILE_CHARS,
   MAX_VIDEOS_PER_MSG,
   MAX_VIDEO_BYTES,
   MAX_ZIP_BYTES,
   PAGES,
+  TRANSCRIBE_TIMEOUT_MS,
 } from './constants';
 import type {
   Attachment,
   ChatMessage,
   HomeChat,
-  PendingJob,
   Prefs,
   Project,
   ViewType,
 } from './types';
 import {
-  addPendingJob,
-  clearPendingJobs,
   clearSavedChats,
   dirOf,
   getMessagesLeft,
   incrementUsage,
   kv,
   loadLastOpen,
-  loadPendingJobs,
   loadSavedChats,
   loadSavedProjects,
   loadUserProfile,
-  removePendingJob,
   saveChatsSafe,
   saveLastOpen,
   saveProjectsSafe,
@@ -376,8 +373,7 @@ export default function App() {
   const [inputText, setInputText] = useState('');
   const [pendingAttachments, setPendingAttachments] = useState<Attachment[]>([]);
   const [isPreparingFiles, setIsPreparingFiles] = useState(false);
-  const [activeJobs, setActiveJobs] = useState<Array<{ jobId: string; chatKey: string }>>([]);
-  const [preparingChatKeys, setPreparingChatKeys] = useState<string[]>([]);
+  const [isBusy, setIsBusy] = useState(false);
   const [messagesLeft, setMessagesLeft] = useState<number>(() => getMessagesLeft());
 
   const [collapsed, setCollapsed] = useState(false);
@@ -402,8 +398,8 @@ export default function App() {
   const toastTimerRef = useRef<number | null>(null);
   const copyTimerRef = useRef<number | null>(null);
 
-  const activePollsRef = useRef<Map<string, () => void>>(new Map());
-  const uploadAbortsRef = useRef<Set<AbortController>>(new Set());
+  const activeAbortRef = useRef<AbortController | null>(null);
+  const activeStreamCleanupRef = useRef<(() => void) | null>(null);
   const pendingAttachmentsRef = useRef<Attachment[]>([]);
   pendingAttachmentsRef.current = pendingAttachments;
   const currentViewingRef = useRef<{
@@ -416,6 +412,7 @@ export default function App() {
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
+  const micAbortRef = useRef<AbortController | null>(null);
 
   const ttsAbortRef = useRef<AbortController | null>(null);
   const audioElRef = useRef<HTMLAudioElement | null>(null);
@@ -425,15 +422,27 @@ export default function App() {
   const isNarrow = () => window.matchMedia('(max-width:800px)').matches;
   const isDesktopPointer = () => window.matchMedia('(hover:hover) and (pointer:fine)').matches;
 
-  const toast = useCallback((msg: string) => {
+  const hideToast = useCallback(() => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    setToastVisible(false);
+  }, []);
+
+  const toast = useCallback((msg: string, persistent = false, durationMs = 2200) => {
     setToastMsg(msg);
     setToastVisible(true);
     if (toastTimerRef.current !== null) {
       window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
     }
-    toastTimerRef.current = window.setTimeout(() => {
-      setToastVisible(false);
-    }, 2200);
+    if (!persistent) {
+      toastTimerRef.current = window.setTimeout(() => {
+        setToastVisible(false);
+        toastTimerRef.current = null;
+      }, durationMs);
+    }
   }, []);
 
   const scrollDown = useCallback(() => {
@@ -499,17 +508,16 @@ export default function App() {
     setSpeakingMsgId(null);
   }, []);
 
-  const stopAllPollsAndUploads = useCallback(() => {
-    for (const cancel of activePollsRef.current.values()) {
-      cancel();
+  const stopActiveStreams = useCallback(() => {
+    if (activeAbortRef.current) {
+      activeAbortRef.current.abort();
+      activeAbortRef.current = null;
     }
-    activePollsRef.current.clear();
-    for (const ctrl of uploadAbortsRef.current) {
-      ctrl.abort();
+    if (activeStreamCleanupRef.current) {
+      activeStreamCleanupRef.current();
+      activeStreamCleanupRef.current = null;
     }
-    uploadAbortsRef.current.clear();
-    setActiveJobs([]);
-    setPreparingChatKeys([]);
+    setIsBusy(false);
   }, []);
 
   useEffect(() => {
@@ -517,13 +525,19 @@ export default function App() {
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
       }
-      stopAllPollsAndUploads();
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+      stopActiveStreams();
       stopAudio();
+      if (micAbortRef.current) {
+        micAbortRef.current.abort();
+      }
       if (mediaStreamRef.current) {
         mediaStreamRef.current.getTracks().forEach((t) => t.stop());
       }
     };
-  }, [stopAllPollsAndUploads, stopAudio]);
+  }, [stopActiveStreams, stopAudio]);
 
   const activeProject = view === 'project' ? projects.find((p) => p.id === arg) || null : null;
   const activeHomeChat = activeHomeId ? homeChats.find((c) => c.id === activeHomeId) || null : null;
@@ -531,17 +545,7 @@ export default function App() {
     view === 'project' ? activeProject?.msgs || [] : activeHomeChat?.msgs || [];
 
   const isChatView = view === 'home' || view === 'project';
-  const currentChatKey =
-    view === 'project' && activeProject
-      ? `project:${activeProject.id}`
-      : view === 'home' && activeHomeId
-        ? `home:${activeHomeId}`
-        : null;
-  const isCurrentChatBusy = Boolean(
-    currentChatKey &&
-      (preparingChatKeys.includes(currentChatKey) ||
-        activeJobs.some((j) => j.chatKey === currentChatKey))
-  );
+  const isCurrentChatBusy = isBusy;
 
   const navigate = useCallback(
     (nextView: ViewType, nextArg: string | null = null) => {
@@ -661,36 +665,23 @@ export default function App() {
     [activeHomeId, arg, scrollDown, toast, updateActiveMessages, view]
   );
 
-  const startJobPolling = useCallback(
-    (opts: {
-      jobId: string;
+  const streamSseRequest = useCallback(
+    async (opts: {
+      url: string;
+      body: string;
       targetView: 'home' | 'project';
       targetId: string;
       botId: string;
       chatTitle?: string;
       restoreOnFail?: ChatMessage[];
-      allowImmediateDone?: boolean;
+      controller: AbortController;
     }) => {
-      if (activePollsRef.current.has(opts.jobId)) return;
-
-      const chatKey = `${opts.targetView}:${opts.targetId}`;
-      setActiveJobs((prev) =>
-        prev.some((j) => j.jobId === opts.jobId) ? prev : [...prev, { jobId: opts.jobId, chatKey }]
-      );
-
       let disposed = false;
       let finalized = false;
-      let pollInFlight = false;
-      let isFirstPoll = Boolean(opts.allowImmediateDone);
-      let consecutiveFailures = 0;
-
-      let queuedLength = 0;
       let rawPending = '';
       const wordQueue: string[] = [];
       let shownText = '';
-      let jobTerminal: { status: 'done' | 'error'; text: string; error?: string } | null = null;
-
-      let pollTimer: number | null = null;
+      let streamTerminal: { status: 'done' | 'error'; error?: string } | null = null;
       let wordTimer: number | null = null;
 
       const upsertBotMessage = (msgs: ChatMessage[], botMsg: ChatMessage): ChatMessage[] => {
@@ -706,7 +697,10 @@ export default function App() {
         while (true) {
           const match = rawPending.match(/^(\S+\s+|\s+)/);
           if (!match) {
-            if (rawPending.length > 60) {
+            if (!shownText && wordQueue.length === 0 && rawPending.trim().length > 0) {
+              wordQueue.push(rawPending);
+              rawPending = '';
+            } else if (rawPending.length > 60) {
               wordQueue.push(rawPending);
               rawPending = '';
             }
@@ -717,27 +711,27 @@ export default function App() {
         }
       };
 
-      const stopNetworkPolling = () => {
-        if (pollTimer !== null) {
-          window.clearInterval(pollTimer);
-          pollTimer = null;
+      const stopRevealTimer = () => {
+        if (wordTimer !== null) {
+          window.clearInterval(wordTimer);
+          wordTimer = null;
         }
-        document.removeEventListener('visibilitychange', onVisibilityOrOnline);
-        window.removeEventListener('focus', onVisibilityOrOnline);
-        window.removeEventListener('online', onVisibilityOrOnline);
       };
 
       const cleanup = () => {
         if (disposed) return;
         disposed = true;
-        stopNetworkPolling();
-        if (wordTimer !== null) {
-          window.clearInterval(wordTimer);
-          wordTimer = null;
+        stopRevealTimer();
+        if (activeStreamCleanupRef.current === cleanup) {
+          activeStreamCleanupRef.current = null;
         }
-        activePollsRef.current.delete(opts.jobId);
-        setActiveJobs((prev) => prev.filter((j) => j.jobId !== opts.jobId));
+        if (activeAbortRef.current === opts.controller) {
+          activeAbortRef.current = null;
+        }
+        setIsBusy(false);
       };
+
+      activeStreamCleanupRef.current = cleanup;
 
       const finalizeDone = (finalText: string) => {
         if (finalized) return;
@@ -745,7 +739,6 @@ export default function App() {
         cleanup();
         incrementUsage();
         setMessagesLeft(getMessagesLeft());
-        removePendingJob(opts.jobId);
         updateActiveMessages(
           opts.targetView,
           opts.targetId,
@@ -768,7 +761,6 @@ export default function App() {
         if (finalized) return;
         finalized = true;
         cleanup();
-        removePendingJob(opts.jobId);
 
         if (opts.restoreOnFail && opts.restoreOnFail.length > 0 && !partialText) {
           const errBot: ChatMessage = {
@@ -841,220 +833,193 @@ export default function App() {
         window.requestAnimationFrame(() => scrollDownIfViewing(opts.targetView, opts.targetId));
       };
 
-      const pollOnce = async () => {
-        if (disposed || finalized || pollInFlight || jobTerminal) return;
-        pollInFlight = true;
-        try {
-          const res = await fetch(`/api/jobs/${encodeURIComponent(opts.jobId)}`, {
-            method: 'GET',
-            cache: 'no-store',
-          });
+      const startRevealLoop = () => {
+        if (wordTimer !== null) return;
+        wordTimer = window.setInterval(() => {
           if (disposed || finalized) return;
-
-          if (res.status === 404) {
-            finalizeError('', FRIENDLY_ERRORS.UNKNOWN);
-            return;
-          }
-
-          const data = await safeReadJson<{
-            id?: string;
-            status?: 'running' | 'done' | 'error';
-            text?: string;
-            error?: string;
-            errorCode?: string;
-            errorType?: string;
-          }>(res);
-
-          if (!res.ok) {
-            if (res.status >= 400 && res.status < 500) {
-              const friendlyErr = resolveClientErrorMessage(res, data, null);
-              finalizeError('', friendlyErr);
-              return;
+          if (wordQueue.length > 0) {
+            const takeCount = wordQueue.length > 40 ? 4 : wordQueue.length > 15 ? 2 : 1;
+            for (let i = 0; i < takeCount && wordQueue.length > 0; i++) {
+              shownText += wordQueue.shift() || '';
             }
-            consecutiveFailures += 1;
-            if (consecutiveFailures >= 30) {
-              finalizeError('', resolveClientErrorMessage(res, data, null));
+            const displayText = shownText.trimStart();
+            if (displayText) {
+              updateActiveMessages(
+                opts.targetView,
+                opts.targetId,
+                (msgs) =>
+                  upsertBotMessage(msgs, {
+                    id: opts.botId,
+                    role: 'bot',
+                    text: displayText,
+                    done: false,
+                    statusNote: undefined,
+                  }),
+                false,
+                opts.chatTitle
+              );
+              scrollDownIfViewing(opts.targetView, opts.targetId);
             }
-            return;
-          }
-
-          if (!data || !data.status) {
-            consecutiveFailures += 1;
-            if (consecutiveFailures >= 30) {
-              finalizeError('', FRIENDLY_ERRORS.UNKNOWN);
+          } else if (streamTerminal) {
+            if (rawPending) {
+              shownText += rawPending;
+              rawPending = '';
             }
-            return;
-          }
-
-          consecutiveFailures = 0;
-          const serverText = typeof data.text === 'string' ? data.text : '';
-
-          if (isFirstPoll && (data.status === 'done' || data.status === 'error')) {
-            isFirstPoll = false;
-            const cleanText = serverText.trimStart();
-            if (data.status === 'done') {
-              if (cleanText) {
-                finalizeDone(cleanText);
+            const finalClean = shownText.trimStart();
+            if (streamTerminal.status === 'done') {
+              if (finalClean) {
+                finalizeDone(finalClean);
               } else {
                 finalizeError('', FRIENDLY_ERRORS.UNKNOWN);
               }
             } else {
-              finalizeError(cleanText, data.error || FRIENDLY_ERRORS.UNKNOWN);
+              finalizeError(finalClean, streamTerminal.error || FRIENDLY_ERRORS.UNKNOWN);
             }
-            return;
           }
-          isFirstPoll = false;
-
-          if (serverText.length > queuedLength) {
-            const delta = serverText.slice(queuedLength);
-            queuedLength = serverText.length;
-            pushRawText(delta);
-          }
-
-          if (data.status === 'done') {
-            stopNetworkPolling();
-            if (rawPending) {
-              wordQueue.push(rawPending);
-              rawPending = '';
-            }
-            jobTerminal = { status: 'done', text: serverText };
-          } else if (data.status === 'error') {
-            stopNetworkPolling();
-            if (rawPending) {
-              wordQueue.push(rawPending);
-              rawPending = '';
-            }
-            jobTerminal = {
-              status: 'error',
-              text: serverText,
-              error: data.error || FRIENDLY_ERRORS.UNKNOWN,
-            };
-          }
-        } catch {
-          if (disposed || finalized) return;
-          consecutiveFailures += 1;
-          if (consecutiveFailures >= 60) {
-            finalizeError('', FRIENDLY_ERRORS.NETWORK_ERROR);
-          }
-        } finally {
-          pollInFlight = false;
-        }
+        }, 20);
       };
 
-      function onVisibilityOrOnline() {
-        if (document.visibilityState === 'visible') {
-          void pollOnce();
-        }
-      }
+      try {
+        const res = await fetch(opts.url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: opts.controller.signal,
+          body: opts.body,
+        });
 
-      wordTimer = window.setInterval(() => {
-        if (disposed || finalized) return;
-        if (wordQueue.length > 0) {
-          const takeCount = wordQueue.length > 40 ? 3 : wordQueue.length > 15 ? 2 : 1;
-          for (let i = 0; i < takeCount && wordQueue.length > 0; i++) {
-            shownText += wordQueue.shift() || '';
+        if (opts.controller.signal.aborted || disposed) return;
+
+        if (!res.ok) {
+          const errData = await safeReadJson<ApiErrorPayload>(res);
+          const friendlyErr = resolveClientErrorMessage(res, errData, null);
+          finalizeError('', friendlyErr);
+          return;
+        }
+
+        const contentType = (res.headers.get('content-type') || '').toLowerCase();
+        if (!res.body || contentType.includes('application/json')) {
+          const jsonFallback = await safeReadJson<ApiErrorPayload>(res);
+          finalizeError('', resolveClientErrorMessage(res, jsonFallback, null));
+          return;
+        }
+
+        startRevealLoop();
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let sseBuffer = '';
+
+        const handleSseBlock = (block: string) => {
+          const lines = block.split('\n');
+          let eventName = 'message';
+          const dataLines: string[] = [];
+
+          for (const rawLine of lines) {
+            const line = rawLine.trimEnd();
+            if (!line || line.startsWith(':')) continue;
+            if (line.startsWith('event:')) {
+              eventName = line.slice(6).trim();
+            } else if (line.startsWith('data:')) {
+              dataLines.push(line.slice(5).trimStart());
+            }
           }
-          const displayText = shownText.trimStart();
-          if (displayText) {
-            updateActiveMessages(
-              opts.targetView,
-              opts.targetId,
-              (msgs) =>
-                upsertBotMessage(msgs, {
-                  id: opts.botId,
-                  role: 'bot',
-                  text: displayText,
-                  done: false,
-                  statusNote: undefined,
-                }),
-              false,
-              opts.chatTitle
-            );
-            scrollDownIfViewing(opts.targetView, opts.targetId);
+
+          if (dataLines.length === 0) return;
+          const rawData = dataLines.join('\n');
+          let parsed: (ApiErrorPayload & { text?: string; ok?: boolean }) | null = null;
+          try {
+            parsed = JSON.parse(rawData) as ApiErrorPayload & { text?: string; ok?: boolean };
+          } catch {
+            return;
           }
-        } else if (jobTerminal) {
+
+          if (eventName === 'chunk') {
+            if (typeof parsed?.text === 'string' && parsed.text.length > 0) {
+              pushRawText(parsed.text);
+            }
+          } else if (eventName === 'done') {
+            if (rawPending) {
+              wordQueue.push(rawPending);
+              rawPending = '';
+            }
+            streamTerminal = { status: 'done' };
+          } else if (eventName === 'error') {
+            if (rawPending) {
+              wordQueue.push(rawPending);
+              rawPending = '';
+            }
+            streamTerminal = {
+              status: 'error',
+              error: resolveClientErrorMessage(res, parsed, null),
+            };
+          }
+        };
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (opts.controller.signal.aborted || disposed) {
+            await reader.cancel().catch(() => {});
+            return;
+          }
+          if (value) {
+            sseBuffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+            let sepIdx = sseBuffer.indexOf('\n\n');
+            while (sepIdx >= 0) {
+              const block = sseBuffer.slice(0, sepIdx);
+              sseBuffer = sseBuffer.slice(sepIdx + 2);
+              handleSseBlock(block);
+              sepIdx = sseBuffer.indexOf('\n\n');
+            }
+          }
+          if (done) {
+            sseBuffer += decoder.decode().replace(/\r\n/g, '\n');
+            if (sseBuffer.trim()) {
+              handleSseBlock(sseBuffer);
+              sseBuffer = '';
+            }
+            break;
+          }
+        }
+
+        if (!streamTerminal && !finalized && !disposed) {
           if (rawPending) {
-            shownText += rawPending;
+            wordQueue.push(rawPending);
             rawPending = '';
           }
-          const finalClean = (jobTerminal.text || shownText).trimStart();
-          if (jobTerminal.status === 'done') {
-            if (finalClean) {
-              finalizeDone(finalClean);
-            } else {
-              finalizeError('', FRIENDLY_ERRORS.UNKNOWN);
-            }
+          if (shownText.trim() || wordQueue.length > 0) {
+            streamTerminal = { status: 'done' };
           } else {
-            finalizeError(finalClean, jobTerminal.error || FRIENDLY_ERRORS.UNKNOWN);
+            streamTerminal = { status: 'error', error: FRIENDLY_ERRORS.UNKNOWN };
           }
         }
-      }, 24);
-
-      activePollsRef.current.set(opts.jobId, cleanup);
-      document.addEventListener('visibilitychange', onVisibilityOrOnline);
-      window.addEventListener('focus', onVisibilityOrOnline);
-      window.addEventListener('online', onVisibilityOrOnline);
-      pollTimer = window.setInterval(() => {
-        void pollOnce();
-      }, 1000);
-      void pollOnce();
+      } catch (err) {
+        if ((err as Error)?.name === 'AbortError' || opts.controller.signal.aborted) {
+          cleanup();
+          if (opts.restoreOnFail && opts.restoreOnFail.length > 0) {
+            updateActiveMessages(opts.targetView, opts.targetId, (msgs) => {
+              const out: ChatMessage[] = [];
+              for (const m of msgs) {
+                if (m.id === opts.botId) {
+                  out.push(...opts.restoreOnFail!);
+                } else {
+                  out.push(m);
+                }
+              }
+              return out;
+            });
+          } else {
+            updateActiveMessages(opts.targetView, opts.targetId, (msgs) =>
+              msgs.filter((m) => m.id !== opts.botId)
+            );
+          }
+          return;
+        }
+        const partial = (shownText + wordQueue.join('') + rawPending).trimStart();
+        finalizeError(partial, resolveClientErrorMessage(null, null, err));
+      }
     },
     [scrollDownIfViewing, updateActiveMessages]
   );
-
-  useEffect(() => {
-    const pendingJobs: PendingJob[] = loadPendingJobs();
-    if (pendingJobs.length === 0) return;
-
-    const currentProjects = loadSavedProjects();
-    const currentChats = loadSavedChats();
-
-    for (const job of pendingJobs) {
-      if (job.view === 'project' && !currentProjects.some((p) => p.id === job.chatId)) {
-        removePendingJob(job.jobId);
-        continue;
-      }
-
-      if (job.view === 'home' && !currentChats.some((c) => c.id === job.chatId)) {
-        // Still poll the job so its finished reply gets attached cleanly
-      }
-
-      updateActiveMessages(
-        job.view,
-        job.chatId,
-        (msgs) => {
-          if (msgs.some((m) => m.id === job.botMsgId)) return msgs;
-          return [
-            ...msgs,
-            {
-              id: job.botMsgId,
-              role: 'bot',
-              text: '',
-              done: false,
-            },
-          ];
-        },
-        false,
-        job.chatTitle
-      );
-
-      startJobPolling({
-        jobId: job.jobId,
-        targetView: job.view,
-        targetId: job.chatId,
-        botId: job.botMsgId,
-        chatTitle: job.chatTitle,
-        allowImmediateDone: true,
-      });
-    }
-
-    return () => {
-      for (const cancel of activePollsRef.current.values()) {
-        cancel();
-      }
-      activePollsRef.current.clear();
-    };
-  }, [startJobPolling, updateActiveMessages]);
 
   const handleSend = async () => {
     if (isCurrentChatBusy || isPreparingFiles) return;
@@ -1093,11 +1058,6 @@ export default function App() {
     }
 
     if (!targetId) return;
-
-    const chatKey = `${targetView}:${targetId}`;
-    if (preparingChatKeys.includes(chatKey) || activeJobs.some((j) => j.chatKey === chatKey)) {
-      return;
-    }
 
     const zipAttachment =
       attachmentsToSend.length === 1 && attachmentsToSend[0].isZip && attachmentsToSend[0].file
@@ -1148,15 +1108,17 @@ export default function App() {
 
     setInputText('');
     setPendingAttachments([]);
-    setPreparingChatKeys((prev) => (prev.includes(chatKey) ? prev : [...prev, chatKey]));
+    setIsBusy(true);
     window.requestAnimationFrame(scrollDown);
 
     const controller = new AbortController();
-    uploadAbortsRef.current.add(controller);
+    activeAbortRef.current = controller;
 
     const finishPreparing = () => {
-      uploadAbortsRef.current.delete(controller);
-      setPreparingChatKeys((prev) => prev.filter((k) => k !== chatKey));
+      if (activeAbortRef.current === controller) {
+        activeAbortRef.current = null;
+      }
+      setIsBusy(false);
     };
 
     if (isZip && zipAttachment?.file) {
@@ -1215,83 +1177,22 @@ export default function App() {
         return;
       }
 
-      try {
-        const res = await fetch('/api/jobs', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          signal: controller.signal,
-          body: JSON.stringify({
-            kind: 'zip',
-            zipName: extracted.zipName,
-            userPrompt: text,
-            files: extracted.files,
-            envFiles: extracted.envFiles,
-            skippedItems: extracted.skippedItems,
-            omittedFiles: extracted.omittedFiles,
-          }),
-        });
-
-        const data = await safeReadJson<{
-          id?: string;
-          error?: string;
-          errorCode?: string;
-          errorType?: string;
-        }>(res);
-
-        if (!res.ok || !data?.id) {
-          const friendlyErr = resolveClientErrorMessage(res, data, null);
-          updateActiveMessages(
-            targetView,
-            targetId,
-            (msgs) =>
-              msgs.map((m) =>
-                m.id === botId
-                  ? { ...m, text: friendlyErr, done: true, isError: true, statusNote: undefined }
-                  : m
-              ),
-            true,
-            chatTitle
-          );
-          return;
-        }
-
-        addPendingJob({
-          jobId: data.id,
-          chatId: targetId,
-          view: targetView,
-          botMsgId: botId,
-          chatTitle,
-          createdAt: Date.now(),
-        });
-        updateActiveMessages(targetView, targetId, (msgs) => msgs, true, chatTitle);
-        startJobPolling({
-          jobId: data.id,
-          targetView,
-          targetId,
-          botId,
-          chatTitle,
-        });
-      } catch (err) {
-        if ((err as Error)?.name === 'AbortError') {
-          updateActiveMessages(targetView, targetId, (msgs) => msgs.filter((m) => m.id !== botId));
-          return;
-        }
-        const friendlyErr = resolveClientErrorMessage(null, null, err);
-        updateActiveMessages(
-          targetView,
-          targetId,
-          (msgs) =>
-            msgs.map((m) =>
-              m.id === botId
-                ? { ...m, text: friendlyErr, done: true, isError: true, statusNote: undefined }
-                : m
-            ),
-          true,
-          chatTitle
-        );
-      } finally {
-        finishPreparing();
-      }
+      await streamSseRequest({
+        url: '/api/analyze-zip',
+        body: JSON.stringify({
+          zipName: extracted.zipName,
+          userPrompt: text,
+          files: extracted.files,
+          envFiles: extracted.envFiles,
+          skippedItems: extracted.skippedItems,
+          omittedFiles: extracted.omittedFiles,
+        }),
+        targetView,
+        targetId,
+        botId,
+        chatTitle,
+        controller,
+      });
       return;
     }
 
@@ -1580,11 +1481,16 @@ export default function App() {
       }
     }
 
-    const buildChatRequestBody = (conversationForApi: ChatMessage[]) =>
-      JSON.stringify({
+    const buildChatRequestBody = (conversationForApi: ChatMessage[]) => {
+      const profileToSend = userProfile.trim().slice(0, MAX_USER_PROFILE_CHARS);
+      const recentMessages = conversationForApi
+        .filter((m) => !m.isError)
+        .slice(-MAX_CONTEXT_MESSAGES);
+
+      return JSON.stringify({
         defaultLang: prefs.lang,
-        userProfile: userProfile.trim() ? userProfile : undefined,
-        messages: conversationForApi.map((m) => {
+        userProfile: profileToSend || undefined,
+        messages: recentMessages.map((m) => {
           const rawAtts =
             m.attachments && m.attachments.length > 0
               ? m.attachments
@@ -1621,78 +1527,18 @@ export default function App() {
           };
         }),
       });
+    };
 
     const conversationForApi = [...existingMsgs, currentUserMsg];
-
-    try {
-      const res = await fetch('/api/jobs', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: controller.signal,
-        body: buildChatRequestBody(conversationForApi),
-      });
-
-      const data = await safeReadJson<{
-        id?: string;
-        error?: string;
-        errorCode?: string;
-        errorType?: string;
-      }>(res);
-
-      if (!res.ok || !data?.id) {
-        const friendlyErr = resolveClientErrorMessage(res, data, null);
-        updateActiveMessages(
-          targetView,
-          targetId,
-          (msgs) =>
-            msgs.map((m) =>
-              m.id === botId
-                ? { ...m, text: friendlyErr, done: true, isError: true, statusNote: undefined }
-                : m
-            ),
-          true,
-          chatTitle
-        );
-        return;
-      }
-
-      addPendingJob({
-        jobId: data.id,
-        chatId: targetId,
-        view: targetView,
-        botMsgId: botId,
-        chatTitle,
-        createdAt: Date.now(),
-      });
-      updateActiveMessages(targetView, targetId, (msgs) => msgs, true, chatTitle);
-      startJobPolling({
-        jobId: data.id,
-        targetView,
-        targetId,
-        botId,
-        chatTitle,
-      });
-    } catch (err) {
-      if ((err as Error)?.name === 'AbortError') {
-        updateActiveMessages(targetView, targetId, (msgs) => msgs.filter((m) => m.id !== botId));
-        return;
-      }
-      const friendlyErr = resolveClientErrorMessage(null, null, err);
-      updateActiveMessages(
-        targetView,
-        targetId,
-        (msgs) =>
-          msgs.map((m) =>
-            m.id === botId
-              ? { ...m, text: friendlyErr, done: true, isError: true, statusNote: undefined }
-              : m
-          ),
-        true,
-        chatTitle
-      );
-    } finally {
-      finishPreparing();
-    }
+    await streamSseRequest({
+      url: '/api/chat',
+      body: buildChatRequestBody(conversationForApi),
+      targetView,
+      targetId,
+      botId,
+      chatTitle,
+      controller,
+    });
   };
 
   const handleRegenerate = async (targetBot: ChatMessage) => {
@@ -1724,6 +1570,10 @@ export default function App() {
     stopAudio();
 
     const conversationForApi = activeMsgs.slice(0, userIdx + 1);
+    const recentMessages = conversationForApi
+      .filter((m) => !m.isError)
+      .slice(-MAX_CONTEXT_MESSAGES);
+    const profileToSend = userProfile.trim().slice(0, MAX_USER_PROFILE_CHARS);
     const previousTail = activeMsgs.slice(botIdx);
     const newBotId = uid();
     const botPlaceholder: ChatMessage = {
@@ -1732,7 +1582,6 @@ export default function App() {
       text: '',
       done: false,
     };
-    const chatKey = `${targetView}:${targetId}`;
 
     updateActiveMessages(
       targetView,
@@ -1741,156 +1590,61 @@ export default function App() {
       false,
       chatTitle
     );
-    setPreparingChatKeys((prev) => (prev.includes(chatKey) ? prev : [...prev, chatKey]));
+    setIsBusy(true);
     window.requestAnimationFrame(scrollDown);
 
     const controller = new AbortController();
-    uploadAbortsRef.current.add(controller);
+    activeAbortRef.current = controller;
 
-    try {
-      const res = await fetch('/api/jobs', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: controller.signal,
-        body: JSON.stringify({
-          defaultLang: prefs.lang,
-          userProfile: userProfile.trim() ? userProfile : undefined,
-          messages: conversationForApi.map((m) => {
-            const rawAtts =
-              m.attachments && m.attachments.length > 0
-                ? m.attachments
-                : m.attachment
-                  ? [m.attachment]
-                  : [];
+    await streamSseRequest({
+      url: '/api/chat',
+      body: JSON.stringify({
+        defaultLang: prefs.lang,
+        userProfile: profileToSend || undefined,
+        messages: recentMessages.map((m) => {
+          const rawAtts =
+            m.attachments && m.attachments.length > 0
+              ? m.attachments
+              : m.attachment
+                ? [m.attachment]
+                : [];
 
-            const apiAtts = rawAtts
-              .filter((a) => {
-                if (a.isZip) return false;
-                if (a.fileUri) {
-                  if (a.expiresAt) {
-                    const expMs = Date.parse(a.expiresAt);
-                    if (Number.isFinite(expMs) && Date.now() >= expMs - 60_000) {
-                      return false;
-                    }
+          const apiAtts = rawAtts
+            .filter((a) => {
+              if (a.isZip) return false;
+              if (a.fileUri) {
+                if (a.expiresAt) {
+                  const expMs = Date.parse(a.expiresAt);
+                  if (Number.isFinite(expMs) && Date.now() >= expMs - 60_000) {
+                    return false;
                   }
-                  return true;
                 }
-                return Boolean(a.data);
-              })
-              .map((a) => ({
-                name: a.name,
-                mimeType: a.mimeType,
-                data: a.fileUri ? undefined : a.data,
-                fileUri: a.fileUri,
-              }));
-
-            return {
-              role: m.role,
-              text: m.text,
-              isError: m.isError,
-              attachments: apiAtts.length > 0 ? apiAtts : undefined,
-            };
-          }),
-        }),
-      });
-
-      const data = await safeReadJson<{
-        id?: string;
-        error?: string;
-        errorCode?: string;
-        errorType?: string;
-      }>(res);
-
-      if (!res.ok || !data?.id) {
-        const friendlyErr = resolveClientErrorMessage(res, data, null);
-        const errBot: ChatMessage = {
-          id: uid(),
-          role: 'bot',
-          text: friendlyErr,
-          done: true,
-          isError: true,
-        };
-        updateActiveMessages(
-          targetView,
-          targetId,
-          (msgs) => {
-            const out: ChatMessage[] = [];
-            for (const m of msgs) {
-              if (m.id === newBotId) {
-                out.push(...previousTail, errBot);
-              } else {
-                out.push(m);
+                return true;
               }
-            }
-            return out;
-          },
-          true,
-          chatTitle
-        );
-        return;
-      }
+              return Boolean(a.data);
+            })
+            .map((a) => ({
+              name: a.name,
+              mimeType: a.mimeType,
+              data: a.fileUri ? undefined : a.data,
+              fileUri: a.fileUri,
+            }));
 
-      addPendingJob({
-        jobId: data.id,
-        chatId: targetId,
-        view: targetView,
-        botMsgId: newBotId,
-        chatTitle,
-        createdAt: Date.now(),
-      });
-      updateActiveMessages(targetView, targetId, (msgs) => msgs, true, chatTitle);
-      startJobPolling({
-        jobId: data.id,
-        targetView,
-        targetId,
-        botId: newBotId,
-        chatTitle,
-        restoreOnFail: previousTail,
-      });
-    } catch (err) {
-      if ((err as Error)?.name === 'AbortError') {
-        updateActiveMessages(targetView, targetId, (msgs) => {
-          const out: ChatMessage[] = [];
-          for (const m of msgs) {
-            if (m.id === newBotId) {
-              out.push(...previousTail);
-            } else {
-              out.push(m);
-            }
-          }
-          return out;
-        });
-        return;
-      }
-      const friendlyErr = resolveClientErrorMessage(null, null, err);
-      const errBot: ChatMessage = {
-        id: uid(),
-        role: 'bot',
-        text: friendlyErr,
-        done: true,
-        isError: true,
-      };
-      updateActiveMessages(
-        targetView,
-        targetId,
-        (msgs) => {
-          const out: ChatMessage[] = [];
-          for (const m of msgs) {
-            if (m.id === newBotId) {
-              out.push(...previousTail, errBot);
-            } else {
-              out.push(m);
-            }
-          }
-          return out;
-        },
-        true,
-        chatTitle
-      );
-    } finally {
-      uploadAbortsRef.current.delete(controller);
-      setPreparingChatKeys((prev) => prev.filter((k) => k !== chatKey));
-    }
+          return {
+            role: m.role,
+            text: m.text,
+            isError: m.isError,
+            attachments: apiAtts.length > 0 ? apiAtts : undefined,
+          };
+        }),
+      }),
+      targetView,
+      targetId,
+      botId: newBotId,
+      chatTitle,
+      restoreOnFail: previousTail,
+      controller,
+    });
   };
 
   const handleCopy = async (m: ChatMessage) => {
@@ -2078,17 +1832,51 @@ export default function App() {
     }
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            channelCount: 1,
+            sampleRate: 16000,
+            echoCancellation: true,
+            noiseSuppression: true,
+          },
+        });
+      } catch (constraintErr) {
+        const errName = (constraintErr as { name?: string })?.name || '';
+        if (errName === 'OverconstrainedError' || errName === 'ConstraintNotSatisfiedError') {
+          stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        } else {
+          throw constraintErr;
+        }
+      }
       mediaStreamRef.current = stream;
 
-      const candidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg'];
+      const candidates = [
+        'audio/webm;codecs=opus',
+        'audio/webm',
+        'audio/mp4;codecs=mp4a.40.2',
+        'audio/mp4',
+        'audio/ogg;codecs=opus',
+        'audio/ogg',
+      ];
       const supportedType = candidates.find(
         (t) => typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(t)
       );
 
-      const recorder = supportedType
-        ? new MediaRecorder(stream, { mimeType: supportedType })
-        : new MediaRecorder(stream);
+      const recorderOptions: MediaRecorderOptions = {
+        audioBitsPerSecond: 24000,
+        ...(supportedType ? { mimeType: supportedType } : {}),
+      };
+
+      let recorder: MediaRecorder;
+      try {
+        recorder = new MediaRecorder(stream, recorderOptions);
+      } catch {
+        recorder = supportedType
+          ? new MediaRecorder(stream, { mimeType: supportedType })
+          : new MediaRecorder(stream);
+      }
 
       audioChunksRef.current = [];
       recorder.ondataavailable = (e) => {
@@ -2113,7 +1901,15 @@ export default function App() {
         }
 
         setIsTranscribing(true);
-        toast('Transcribing...');
+        toast('لکھ رہا ہوں...', true);
+
+        const controller = new AbortController();
+        micAbortRef.current = controller;
+        let timedOut = false;
+        const timeoutTimer = window.setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, TRANSCRIBE_TIMEOUT_MS);
 
         try {
           const base64 = await new Promise<string>((resolve, reject) => {
@@ -2130,13 +1926,13 @@ export default function App() {
           const res = await fetch('/api/transcribe', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
+            signal: controller.signal,
             body: JSON.stringify({ audioBase64: base64, mimeType }),
           });
           if (!res.ok) {
             const errData = await safeReadJson<ApiErrorPayload>(res);
             const friendlyErr = resolveClientErrorMessage(res, errData, null);
-            toast(friendlyErr);
-            appendErrorToChat(friendlyErr);
+            toast(friendlyErr, false, 3500);
             return;
           }
 
@@ -2149,8 +1945,7 @@ export default function App() {
 
           if (!data || data.error) {
             const friendlyErr = resolveClientErrorMessage(res, data, null);
-            toast(friendlyErr);
-            appendErrorToChat(friendlyErr);
+            toast(friendlyErr, false, 3500);
             return;
           }
 
@@ -2160,16 +1955,28 @@ export default function App() {
             return;
           }
 
+          hideToast();
           setInputText((prev) => (prev ? `${prev.trimEnd()} ${transcript}` : transcript));
           window.requestAnimationFrame(() => {
             growTextarea();
             textareaRef.current?.focus();
           });
         } catch (err) {
+          if (timedOut) {
+            toast(FRIENDLY_ERRORS.TRANSCRIBE_TIMEOUT, false, 3500);
+            return;
+          }
+          if ((err as Error)?.name === 'AbortError') {
+            hideToast();
+            return;
+          }
           const friendlyErr = resolveClientErrorMessage(null, null, err);
-          toast(friendlyErr);
-          appendErrorToChat(friendlyErr);
+          toast(friendlyErr, false, 3500);
         } finally {
+          window.clearTimeout(timeoutTimer);
+          if (micAbortRef.current === controller) {
+            micAbortRef.current = null;
+          }
           setIsTranscribing(false);
         }
       };
@@ -2177,7 +1984,7 @@ export default function App() {
       mediaRecorderRef.current = recorder;
       recorder.start();
       setIsRecording(true);
-      toast('Listening... tap mic again to stop');
+      toast('سن رہا ہوں...', true);
     } catch (err) {
       const name = (err as { name?: string })?.name || '';
       if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || name === 'SecurityError') {
@@ -2354,6 +2161,7 @@ export default function App() {
   };
 
   const handleNewChat = () => {
+    stopActiveStreams();
     stopAudio();
     setActiveHomeId(null);
     navigate('home');
@@ -2381,8 +2189,7 @@ export default function App() {
   };
 
   const handleClearAllChats = () => {
-    stopAllPollsAndUploads();
-    clearPendingJobs();
+    stopActiveStreams();
     stopAudio();
     setHomeChats([]);
     setActiveHomeId(null);
@@ -2497,6 +2304,7 @@ export default function App() {
                 className={`hist${view === 'home' && activeHomeId === chat.id ? ' active' : ''}`}
                 title={chat.title}
                 onClick={() => {
+                  stopActiveStreams();
                   setActiveHomeId(chat.id);
                   navigate('home');
                 }}
@@ -2793,17 +2601,12 @@ export default function App() {
                         id="userProfile"
                         className="profile-area"
                         rows={6}
-                        maxLength={MAX_USER_PROFILE_CHARS}
                         dir={profileDraft ? dirOf(profileDraft) : 'ltr'}
                         value={profileDraft}
-                        onChange={(e) =>
-                          setProfileDraft(e.target.value.slice(0, MAX_USER_PROFILE_CHARS))
-                        }
+                        onChange={(e) => setProfileDraft(e.target.value)}
                       />
                       <div className="profile-foot">
-                        <span className="small">
-                          {profileDraft.length}/{MAX_USER_PROFILE_CHARS}
-                        </span>
+                        <span className="small">{profileDraft.length}</span>
                         <button
                           type="button"
                           className="btn"

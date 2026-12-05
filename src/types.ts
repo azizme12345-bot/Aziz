@@ -53,13 +53,4 @@ export interface Usage {
   n: number;
 }
 
-export interface PendingJob {
-  jobId: string;
-  chatId: string;
-  view: 'home' | 'project';
-  botMsgId: string;
-  chatTitle?: string;
-  createdAt: number;
-}
-
 export type ViewType = 'home' | 'projects' | 'project' | 'settings' | 'page';

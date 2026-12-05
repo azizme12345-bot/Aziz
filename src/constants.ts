@@ -10,7 +10,9 @@ export const MAX_VIDEOS_PER_MSG = 10;
 export const MAX_IMAGE_SIDE = 1600;
 export const IMAGE_JPEG_QUALITY = 0.85;
 export const MAX_ZIP_TEXT_CHARS = 200_000;
-export const MAX_USER_PROFILE_CHARS = 2000;
+export const MAX_USER_PROFILE_CHARS = 3000;
+export const MAX_CONTEXT_MESSAGES = 12;
+export const TRANSCRIBE_TIMEOUT_MS = 15_000;
 export const RTL = /[\u0600-\u06FF]/;
 
 export const FRIENDLY_ERRORS = {
@@ -18,6 +20,7 @@ export const FRIENDLY_ERRORS = {
   MODEL_NOT_FOUND: 'یہ AI ماڈل فی الحال دستیاب نہیں۔',
   AUTH_ERROR: 'API key درست نہیں ہے یا اس کی اجازت نہیں ہے۔',
   NETWORK_ERROR: 'انٹرنیٹ کنکشن چیک کریں اور دوبارہ کوشش کریں۔',
+  TRANSCRIBE_TIMEOUT: 'آواز لکھنے میں دیر ہو رہی ہے۔ دوبارہ کوشش کریں۔',
   UNKNOWN: 'کچھ مسئلہ ہو گیا۔ دوبارہ کوشش کریں۔',
 } as const;
 

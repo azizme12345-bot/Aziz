@@ -1,9 +1,8 @@
-import { DAILY_LIMIT, MAX_SAVED_CHATS, MAX_USER_PROFILE_CHARS, RTL } from '../constants';
+import { DAILY_LIMIT, MAX_SAVED_CHATS, RTL } from '../constants';
 import type {
   ChatMessage,
   HomeChat,
   LastOpenState,
-  PendingJob,
   Project,
   Usage,
 } from '../types';
@@ -12,7 +11,6 @@ const CHATS_KEY = 'aziz-chats';
 const PROJECTS_KEY = 'aziz-projects';
 const LAST_OPEN_KEY = 'aziz-last-open';
 const USER_PROFILE_KEY = 'aziz-user-profile';
-const PENDING_JOBS_KEY = 'aziz-pending-jobs';
 
 export const kv = {
   get<T>(k: string, d: T): T {
@@ -140,7 +138,7 @@ export function saveChatsSafe(chats: HomeChat[]): void {
         msgs: sanitizeMessagesForSave(c.msgs, stripData),
         time: c.time,
       }))
-      .filter((c) => c.msgs.length > 0)
+      .filter((c) => c.msgs.length > 0 && c.msgs.some((m) => m.role === 'bot' && m.done))
       .sort((a, b) => b.time - a.time)
       .slice(0, MAX_SAVED_CHATS);
 
@@ -226,14 +224,14 @@ export function saveLastOpen(state: LastOpenState): void {
 export function loadUserProfile(): string {
   try {
     const raw = localStorage.getItem(USER_PROFILE_KEY);
-    return typeof raw === 'string' ? raw.slice(0, MAX_USER_PROFILE_CHARS) : '';
+    return typeof raw === 'string' ? raw : '';
   } catch {
     return '';
   }
 }
 
 export function saveUserProfile(text: string): string {
-  const clean = (typeof text === 'string' ? text : '').slice(0, MAX_USER_PROFILE_CHARS);
+  const clean = typeof text === 'string' ? text : '';
   try {
     if (clean.trim()) {
       localStorage.setItem(USER_PROFILE_KEY, clean);
@@ -245,49 +243,4 @@ export function saveUserProfile(text: string): string {
     // Ignore storage quota errors cleanly
   }
   return clean;
-}
-
-export function loadPendingJobs(): PendingJob[] {
-  try {
-    const raw = localStorage.getItem(PENDING_JOBS_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (j): j is PendingJob =>
-        Boolean(j) &&
-        typeof (j as PendingJob).jobId === 'string' &&
-        typeof (j as PendingJob).chatId === 'string' &&
-        ((j as PendingJob).view === 'home' || (j as PendingJob).view === 'project') &&
-        typeof (j as PendingJob).botMsgId === 'string'
-    );
-  } catch {
-    return [];
-  }
-}
-
-export function savePendingJobs(jobs: PendingJob[]): void {
-  try {
-    if (jobs.length === 0) {
-      localStorage.removeItem(PENDING_JOBS_KEY);
-    } else {
-      localStorage.setItem(PENDING_JOBS_KEY, JSON.stringify(jobs));
-    }
-  } catch {
-    // Ignore storage quota errors cleanly
-  }
-}
-
-export function addPendingJob(job: PendingJob): void {
-  const existing = loadPendingJobs().filter((j) => j.jobId !== job.jobId);
-  savePendingJobs([...existing, job]);
-}
-
-export function removePendingJob(jobId: string): void {
-  const next = loadPendingJobs().filter((j) => j.jobId !== jobId);
-  savePendingJobs(next);
-}
-
-export function clearPendingJobs(): void {
-  kv.remove(PENDING_JOBS_KEY);
 }

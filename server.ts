@@ -7,8 +7,6 @@ import { fileURLToPath } from 'url';
 import {
   handleAnalyzeZip,
   handleChat,
-  handleCreateJob,
-  handleGetJob,
   handleTranscribe,
   handleTts,
   handleUploadVideo,
@@ -29,8 +27,6 @@ async function startServer() {
   app.use(express.json({ limit: '60mb' }));
 
   app.post('/api/video-status', (req: Request, res: Response) => handleVideoStatus(req, res));
-  app.post('/api/jobs', (req: Request, res: Response) => handleCreateJob(req, res));
-  app.get('/api/jobs/:id', (req: Request, res: Response) => handleGetJob(req, res));
   app.post('/api/chat', (req: Request, res: Response) => handleChat(req, res));
   app.post('/api/analyze-zip', (req: Request, res: Response) => handleAnalyzeZip(req, res));
   app.post('/api/transcribe', (req: Request, res: Response) => handleTranscribe(req, res));

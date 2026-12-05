@@ -3,11 +3,9 @@ import fs from 'fs';
 import type { IncomingMessage, ServerResponse } from 'http';
 import os from 'os';
 import path from 'path';
-import { GoogleGenAI, createPartFromUri } from '@google/genai';
-import { Redis } from '@upstash/redis';
-import { getDeadline, waitUntil } from '@vercel/functions';
+import { GoogleGenAI, ThinkingLevel, createPartFromUri } from '@google/genai';
 
-export const MODELS = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'] as const;
+export const MODELS = ['gemini-3.1-flash', 'gemini-3.5-flash'] as const;
 export const TTS_MODELS = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'] as const;
 const RETRY_DELAYS_MS = [1000, 2000];
 const RETRYABLE_STATUSES = new Set([503, 429]);
@@ -27,7 +25,8 @@ const MAX_IMAGES_PER_MSG = 20;
 const MAX_VIDEOS_PER_MSG = 10;
 const MAX_AUDIO_BYTES = 20 * 1024 * 1024;
 const MAX_ZIP_TEXT_CHARS = 200_000;
-const MAX_USER_PROFILE_CHARS = 2000;
+const MAX_USER_PROFILE_CHARS = 3000;
+const MAX_CONTEXT_MESSAGES = 12;
 const MAX_JSON_BODY_BYTES = 60 * 1024 * 1024;
 
 const ALLOWED_IMAGE_MIMES = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp']);
@@ -47,80 +46,6 @@ const LANG_NAMES: Record<string, string> = {
   en: 'English',
   zh: 'Chinese',
 };
-
-const JOB_TTL_SECONDS = 24 * 60 * 60;
-const JOB_KEY_PREFIX = 'aziz:job:';
-
-export interface JobRecord {
-  id: string;
-  status: 'running' | 'done' | 'error';
-  text: string;
-  error?: string;
-  updatedAt: number;
-}
-
-const memoryJobs = new Map<string, { value: JobRecord; expiresAt: number }>();
-let cachedRedisClient: Redis | null | undefined;
-
-function getRedisClient(): Redis | null {
-  if (cachedRedisClient !== undefined) return cachedRedisClient;
-  const url = process.env.KV_REST_API_URL?.trim();
-  const token = process.env.KV_REST_API_TOKEN?.trim();
-  if (url && token) {
-    cachedRedisClient = new Redis({ url, token });
-  } else {
-    cachedRedisClient = null;
-  }
-  return cachedRedisClient;
-}
-
-function pruneExpiredMemoryJobs(now: number): void {
-  if (memoryJobs.size <= 100) return;
-  for (const [key, entry] of memoryJobs.entries()) {
-    if (entry.expiresAt <= now) {
-      memoryJobs.delete(key);
-    }
-  }
-}
-
-async function saveJob(job: JobRecord): Promise<void> {
-  const redis = getRedisClient();
-  const key = `${JOB_KEY_PREFIX}${job.id}`;
-  if (redis) {
-    await redis.set(key, JSON.stringify(job), { ex: JOB_TTL_SECONDS });
-    return;
-  }
-  const now = Date.now();
-  pruneExpiredMemoryJobs(now);
-  memoryJobs.set(key, {
-    value: { ...job },
-    expiresAt: now + JOB_TTL_SECONDS * 1000,
-  });
-}
-
-async function loadJob(id: string): Promise<JobRecord | null> {
-  const redis = getRedisClient();
-  const key = `${JOB_KEY_PREFIX}${id}`;
-  if (redis) {
-    const raw = await redis.get<JobRecord | string>(key);
-    if (!raw) return null;
-    if (typeof raw === 'string') {
-      try {
-        return JSON.parse(raw) as JobRecord;
-      } catch {
-        return null;
-      }
-    }
-    return raw;
-  }
-  const entry = memoryJobs.get(key);
-  if (!entry) return null;
-  if (entry.expiresAt <= Date.now()) {
-    memoryJobs.delete(key);
-    return null;
-  }
-  return entry.value;
-}
 
 export interface ApiRequest extends IncomingMessage {
   body?: unknown;
@@ -448,6 +373,40 @@ async function callModelsWithFallback<T>(
   throw lastError;
 }
 
+function isUnsupportedThinkingLevelError(err: unknown): boolean {
+  const status = extractStatusCode(err);
+  if (status !== 400) return false;
+  const text = String(
+    err && typeof err === 'object'
+      ? (err as { message?: unknown; error?: { message?: unknown } }).message ||
+        (err as { error?: { message?: unknown } }).error?.message ||
+        ''
+      : err || ''
+  ).toLowerCase();
+  if (text.includes('api_key') || text.includes('api key')) return false;
+  return (
+    text.includes('thinking') ||
+    text.includes('minimal') ||
+    text.includes('level') ||
+    text.includes('invalid_argument') ||
+    text.includes('not supported')
+  );
+}
+
+async function runWithLowestThinking<T>(
+  fn: (level: ThinkingLevel) => Promise<T>,
+  canFallbackLevel: () => boolean = () => true
+): Promise<T> {
+  try {
+    return await fn(ThinkingLevel.MINIMAL);
+  } catch (err) {
+    if (canFallbackLevel() && isUnsupportedThinkingLevelError(err)) {
+      return await fn(ThinkingLevel.LOW);
+    }
+    throw err;
+  }
+}
+
 function sendSseEvent(res: ServerResponse, event: string, data: unknown): void {
   if (res.writableEnded) return;
   res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
@@ -458,7 +417,9 @@ function initSseHeaders(res: ServerResponse): void {
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
+  res.setHeader('Content-Encoding', 'none');
   res.setHeader('X-Accel-Buffering', 'no');
+  (res as ServerResponse & { socket?: { setNoDelay?: (noDelay?: boolean) => void } }).socket?.setNoDelay?.(true);
   (res as ServerResponse & { flushHeaders?: () => void }).flushHeaders?.();
 }
 
@@ -803,9 +764,11 @@ function buildChatContentsFromMessages(
   messages: ChatMessagePayload[]
 ): { ok: true; contents: ChatTurn[] } | { ok: false } {
   const contents: ChatTurn[] = [];
+  const validMessages = messages
+    .filter((msg) => Boolean(msg) && typeof msg.role === 'string' && !msg.isError)
+    .slice(-MAX_CONTEXT_MESSAGES);
 
-  for (const msg of messages) {
-    if (!msg || typeof msg.role !== 'string' || msg.isError) continue;
+  for (const msg of validMessages) {
     const role = msg.role === 'bot' ? 'model' : 'user';
     const parts: ChatPart[] = [];
 
@@ -974,261 +937,6 @@ function buildZipPromptBody(payload: {
   return promptSections.join('\n\n');
 }
 
-async function runBackgroundGeminiJob(
-  jobId: string,
-  ai: GoogleGenAI,
-  contents: ChatTurn[] | string,
-  systemInstruction: string
-): Promise<void> {
-  let latestText = '';
-  let lastFlushedText = '';
-  let sentAnyChunk = false;
-  let finished = false;
-  let timedOut = false;
-
-  const jobAbort = new AbortController();
-  const deadline = getDeadline();
-  const remainingMs = deadline ? deadline.getTime() - Date.now() : 295_000;
-  const timeoutMs = Math.max(15_000, Math.min(remainingMs - 8_000, 290_000));
-
-  const timeoutTimer = setTimeout(() => {
-    timedOut = true;
-    jobAbort.abort(new Error('JOB_TIMEOUT'));
-  }, timeoutMs);
-
-  let writeChain: Promise<void> = Promise.resolve();
-  const enqueueWrite = (job: JobRecord) => {
-    writeChain = writeChain
-      .then(() => saveJob(job))
-      .catch((err) => {
-        console.error(`[AZIZ AI /api/jobs] Failed to save job ${jobId}:`, err);
-      });
-    return writeChain;
-  };
-
-  const flushProgress = () => {
-    if (finished) return;
-    if (latestText === lastFlushedText) return;
-    lastFlushedText = latestText;
-    void enqueueWrite({
-      id: jobId,
-      status: 'running',
-      text: latestText,
-      updatedAt: Date.now(),
-    });
-  };
-
-  const flushTimer = setInterval(flushProgress, 750);
-
-  try {
-    await Promise.race([
-      callModelsWithFallback(
-        MODELS,
-        async (model) => {
-          const stream = await ai.models.generateContentStream({
-            model,
-            contents,
-            config: {
-              systemInstruction,
-              abortSignal: jobAbort.signal,
-            },
-          });
-
-          for await (const chunk of stream) {
-            if (jobAbort.signal.aborted) {
-              throw new Error('JOB_TIMEOUT');
-            }
-            const chunkText = chunk.text || '';
-            if (chunkText) {
-              const wasEmpty = !sentAnyChunk;
-              sentAnyChunk = true;
-              latestText += chunkText;
-              if (wasEmpty) {
-                flushProgress();
-              }
-            }
-          }
-
-          if (!sentAnyChunk) {
-            throw new Error('Empty stream response');
-          }
-        },
-        () => jobAbort.signal.aborted,
-        () => !sentAnyChunk && !jobAbort.signal.aborted
-      ),
-      new Promise<never>((_resolve, reject) => {
-        if (jobAbort.signal.aborted) {
-          reject(new Error('JOB_TIMEOUT'));
-          return;
-        }
-        jobAbort.signal.addEventListener('abort', () => reject(new Error('JOB_TIMEOUT')), {
-          once: true,
-        });
-      }),
-    ]);
-
-    finished = true;
-    clearInterval(flushTimer);
-    clearTimeout(timeoutTimer);
-
-    const finalClean = latestText.trimStart();
-    if (!finalClean) {
-      await enqueueWrite({
-        id: jobId,
-        status: 'error',
-        text: '',
-        error: URDU_ERRORS.UNKNOWN,
-        updatedAt: Date.now(),
-      });
-      return;
-    }
-
-    await enqueueWrite({
-      id: jobId,
-      status: 'done',
-      text: finalClean,
-      updatedAt: Date.now(),
-    });
-  } catch (err) {
-    finished = true;
-    clearInterval(flushTimer);
-    clearTimeout(timeoutTimer);
-    console.error(`[AZIZ AI /api/jobs ${jobId} error]:`, err);
-
-    const friendlyErr =
-      timedOut || jobAbort.signal.aborted
-        ? URDU_ERRORS.UNKNOWN
-        : mapErrorToFriendlyResponse(err).error;
-
-    await enqueueWrite({
-      id: jobId,
-      status: 'error',
-      text: latestText.trimStart(),
-      error: friendlyErr,
-      updatedAt: Date.now(),
-    });
-  }
-}
-
-export async function handleCreateJob(req: ApiRequest, res: ServerResponse): Promise<void> {
-  if (req.method && req.method !== 'POST') {
-    sendJson(res, 405, { error: URDU_ERRORS.UNKNOWN, errorCode: 'UNKNOWN' });
-    return;
-  }
-
-  try {
-    const body = await readJsonBody<{
-      kind?: 'chat' | 'zip';
-      messages?: ChatMessagePayload[];
-      defaultLang?: string;
-      userProfile?: string;
-      zipName?: string;
-      userPrompt?: string;
-      files?: ZipFilePayload[];
-      envFiles?: string[];
-      skippedItems?: SkippedItemPayload[];
-      omittedFiles?: string[];
-    }>(req);
-
-    const ai = getAI();
-
-    let contents: ChatTurn[] | string;
-    let systemInstruction: string;
-
-    if (body.kind === 'zip' || (Array.isArray(body.files) && body.files.length > 0)) {
-      const promptBody = buildZipPromptBody(body);
-      if (!promptBody) {
-        sendJson(res, 400, { error: URDU_ERRORS.UNKNOWN, errorCode: 'UNKNOWN' });
-        return;
-      }
-      contents = promptBody;
-      systemInstruction = buildZipAnalysisSystemInstruction();
-    } else {
-      if (!Array.isArray(body.messages) || body.messages.length === 0) {
-        sendJson(res, 400, { error: URDU_ERRORS.UNKNOWN, errorCode: 'UNKNOWN' });
-        return;
-      }
-      const prepared = buildChatContentsFromMessages(body.messages);
-      if (!prepared.ok) {
-        sendJson(res, 400, { error: URDU_ERRORS.UNKNOWN, errorCode: 'UNKNOWN' });
-        return;
-      }
-      contents = prepared.contents;
-      systemInstruction = buildSystemInstruction(
-        typeof body.defaultLang === 'string' ? body.defaultLang : 'auto',
-        body.userProfile
-      );
-    }
-
-    const id = crypto.randomUUID();
-    const initialJob: JobRecord = {
-      id,
-      status: 'running',
-      text: '',
-      updatedAt: Date.now(),
-    };
-    await saveJob(initialJob);
-
-    const backgroundWork = runBackgroundGeminiJob(id, ai, contents, systemInstruction);
-    waitUntil(backgroundWork);
-
-    sendJson(res, 200, { id });
-  } catch (err) {
-    console.error('[AZIZ AI /api/jobs POST error]:', err);
-    const mapped = mapErrorToFriendlyResponse(err);
-    sendJson(res, mapped.httpStatus, {
-      error: mapped.error,
-      errorCode: mapped.errorCode,
-      errorType: mapped.errorType,
-    });
-  }
-}
-
-export async function handleGetJob(req: ApiRequest, res: ServerResponse): Promise<void> {
-  if (req.method && req.method !== 'GET') {
-    sendJson(res, 405, { error: URDU_ERRORS.UNKNOWN, errorCode: 'UNKNOWN' });
-    return;
-  }
-
-  try {
-    let rawId: unknown = req.params?.id;
-    if (!rawId && req.query?.id) {
-      rawId = Array.isArray(req.query.id) ? req.query.id[0] : req.query.id;
-    }
-    if (!rawId && req.url) {
-      const pathname = new URL(req.url, 'http://localhost').pathname;
-      const parts = pathname.split('/').filter(Boolean);
-      const jobsIdx = parts.lastIndexOf('jobs');
-      if (jobsIdx >= 0 && parts[jobsIdx + 1]) {
-        rawId = parts[jobsIdx + 1];
-      }
-    }
-
-    const id = typeof rawId === 'string' ? rawId.trim() : '';
-    if (!id || !/^[a-zA-Z0-9_-]{4,80}$/.test(id)) {
-      sendJson(res, 400, { error: URDU_ERRORS.UNKNOWN, errorCode: 'UNKNOWN' });
-      return;
-    }
-
-    const job = await loadJob(id);
-    if (!job) {
-      sendJson(res, 404, { error: URDU_ERRORS.UNKNOWN, errorCode: 'JOB_NOT_FOUND' });
-      return;
-    }
-
-    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-    sendJson(res, 200, job);
-  } catch (err) {
-    console.error('[AZIZ AI /api/jobs GET error]:', err);
-    const mapped = mapErrorToFriendlyResponse(err);
-    sendJson(res, mapped.httpStatus, {
-      error: mapped.error,
-      errorCode: mapped.errorCode,
-      errorType: mapped.errorType,
-    });
-  }
-}
-
 export async function handleChat(req: ApiRequest, res: ServerResponse): Promise<void> {
   if (req.method && req.method !== 'POST') {
     sendJson(res, 405, { error: URDU_ERRORS.UNKNOWN, errorCode: 'UNKNOWN' });
@@ -1236,6 +944,13 @@ export async function handleChat(req: ApiRequest, res: ServerResponse): Promise<
   }
 
   const isAborted = attachAbortWatcher(res);
+  const abortCtrl = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      abortCtrl.abort();
+    }
+  });
+
   let sseStarted = false;
   let sentAnyChunk = false;
 
@@ -1271,26 +986,35 @@ export async function handleChat(req: ApiRequest, res: ServerResponse): Promise<
     await callModelsWithFallback(
       MODELS,
       async (model) => {
-        const stream = await ai.models.generateContentStream({
-          model,
-          contents,
-          config: { systemInstruction },
-        });
+        await runWithLowestThinking(
+          async (thinkingLevel) => {
+            const stream = await ai.models.generateContentStream({
+              model,
+              contents,
+              config: {
+                systemInstruction,
+                thinkingConfig: { thinkingLevel },
+                abortSignal: abortCtrl.signal,
+              },
+            });
 
-        for await (const chunk of stream) {
-          if (isAborted()) {
-            throw new ClientDisconnectedError();
-          }
-          const chunkText = chunk.text || '';
-          if (chunkText) {
-            sentAnyChunk = true;
-            sendSseEvent(res, 'chunk', { text: chunkText });
-          }
-        }
+            for await (const chunk of stream) {
+              if (isAborted()) {
+                throw new ClientDisconnectedError();
+              }
+              const chunkText = chunk.text || '';
+              if (chunkText) {
+                sentAnyChunk = true;
+                sendSseEvent(res, 'chunk', { text: chunkText });
+              }
+            }
 
-        if (!sentAnyChunk) {
-          throw new Error('Empty stream response');
-        }
+            if (!sentAnyChunk) {
+              throw new Error('Empty stream response');
+            }
+          },
+          () => !sentAnyChunk && !isAborted()
+        );
       },
       isAborted,
       () => !sentAnyChunk
@@ -1420,6 +1144,13 @@ export async function handleTranscribe(req: ApiRequest, res: ServerResponse): Pr
   }
 
   const isAborted = attachAbortWatcher(res);
+  const abortCtrl = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      abortCtrl.abort();
+    }
+  });
+
   try {
     const body = await readJsonBody<{
       audioBase64?: string;
@@ -1440,29 +1171,37 @@ export async function handleTranscribe(req: ApiRequest, res: ServerResponse): Pr
 
     const safeMime =
       typeof mimeType === 'string' && mimeType.startsWith('audio/')
-        ? mimeType.split(';')[0]
+        ? mimeType.split(';')[0].trim().toLowerCase()
         : 'audio/webm';
 
     const ai = getAI();
     const response = await callModelsWithFallback(
       MODELS,
       (model) =>
-        ai.models.generateContent({
-          model,
-          contents: {
-            parts: [
-              {
-                inlineData: {
-                  mimeType: safeMime,
-                  data: audioBase64,
-                },
+        runWithLowestThinking(
+          (thinkingLevel) =>
+            ai.models.generateContent({
+              model,
+              contents: {
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: safeMime,
+                      data: audioBase64,
+                    },
+                  },
+                  {
+                    text: 'Return only the spoken words as plain text. If no speech is audible, return an empty string.',
+                  },
+                ],
               },
-              {
-                text: 'Transcribe the spoken audio accurately into plain text in its original language. Return only the transcribed words without extra commentary or formatting. If no speech is audible, return an empty string.',
+              config: {
+                thinkingConfig: { thinkingLevel },
+                abortSignal: abortCtrl.signal,
               },
-            ],
-          },
-        }),
+            }),
+          () => !isAborted()
+        ),
       isAborted
     );
 
