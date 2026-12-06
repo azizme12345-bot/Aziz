@@ -24,7 +24,7 @@ const MAX_VIDEO_BYTES = 100 * 1024 * 1024;
 const MAX_IMAGES_PER_MSG = 20;
 const MAX_VIDEOS_PER_MSG = 10;
 const MAX_AUDIO_BYTES = 20 * 1024 * 1024;
-const MAX_ZIP_TEXT_CHARS = 200_000;
+const MAX_ZIP_TEXT_CHARS = 300_000;
 const MAX_USER_PROFILE_CHARS = 3000;
 const MAX_CONTEXT_MESSAGES = 12;
 const MAX_JSON_BODY_BYTES = 60 * 1024 * 1024;
@@ -541,7 +541,7 @@ function buildZipAnalysisSystemInstruction(): string {
     'Required report structure (follow these exact 4 sections in order):',
     '1. **خلاصہ (Summary)**: A short summary of what the project does and its overall health (3 to 4 lines).',
     '2. **مسائل (Problems)**: Grouped under **High**, **Medium**, and **Low** headings. (If a severity level has no issues found, state clearly that none were found.)',
-    '3. **چھوڑی گئی فائلیں (Files Skipped)**: List the skipped folders/files, mention any `.env` files that exist (confirming their contents were never read), list any files left out due to the 200,000-character limit, and explain why.',
+    '3. **چھوڑی گئی فائلیں (Files Skipped)**: State the total number of characters sent (from "Total characters sent"), list the skipped folders/files, mention any `.env` files that exist (confirming their contents were never read), list any files left out due to the 300,000-character limit, and explain why.',
     '4. **اگلا قدم (Recommended Next Step)**: One clear recommended next step.',
   ].join('\n');
 }
@@ -909,6 +909,7 @@ function buildZipPromptBody(payload: {
 
   const promptSections: string[] = [
     `Archive name: ${typeof zipName === 'string' && zipName ? zipName : 'project.zip'}`,
+    `Total characters sent: ${totalChars.toLocaleString('en-US')} (limit: 300,000)`,
   ];
   if (typeof userPrompt === 'string' && userPrompt.trim()) {
     promptSections.push(`User request: ${userPrompt.trim()}`);
@@ -918,7 +919,7 @@ function buildZipPromptBody(payload: {
   }
   if (safeOmitted.length > 0) {
     promptSections.push(
-      `Files left out due to 200,000 character limit (${safeOmitted.length}): ${safeOmitted.join(', ')}`
+      `Files left out due to 300,000 character limit (${safeOmitted.length}): ${safeOmitted.join(', ')}`
     );
   }
   if (safeSkipped.length > 0) {

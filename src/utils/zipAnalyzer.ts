@@ -154,7 +154,7 @@ export async function extractZipInBrowser(file: File): Promise<ExtractedZipPaylo
       totalChars += f.content.length + overhead;
     } else {
       omittedFiles.push(f.path);
-      skippedItems.push({ path: f.path, reason: 'left out due to 200,000 character limit' });
+      skippedItems.push({ path: f.path, reason: 'left out due to 300,000 character limit' });
     }
   }
 

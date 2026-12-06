@@ -9,6 +9,7 @@ export interface Attachment {
   size: number;
   isZip?: boolean;
   file?: File;
+  previewUrl?: string;
   fileUri?: string;
   geminiFileName?: string;
   expiresAt?: string;

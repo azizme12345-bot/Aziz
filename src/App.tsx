@@ -317,6 +317,13 @@ function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
+function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1).replace(/\.0$/, '')} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2).replace(/\.?0+$/, '')} MB`;
+}
+
 function getInitialSessionState() {
   const projects = loadSavedProjects();
   const homeChats = loadSavedChats();
@@ -373,6 +380,8 @@ export default function App() {
   const [inputText, setInputText] = useState('');
   const [pendingAttachments, setPendingAttachments] = useState<Attachment[]>([]);
   const [isPreparingFiles, setIsPreparingFiles] = useState(false);
+  const [attMenuOpen, setAttMenuOpen] = useState(false);
+  const [previewAtt, setPreviewAtt] = useState<Attachment | null>(null);
   const [isBusy, setIsBusy] = useState(false);
   const [messagesLeft, setMessagesLeft] = useState<number>(() => getMessagesLeft());
 
@@ -394,7 +403,10 @@ export default function App() {
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const galleryInputRef = useRef<HTMLInputElement | null>(null);
+  const filesInputRef = useRef<HTMLInputElement | null>(null);
+  const attMenuRef = useRef<HTMLDivElement | null>(null);
+  const previewUrlsRef = useRef<Set<string>>(new Set());
   const toastTimerRef = useRef<number | null>(null);
   const copyTimerRef = useRef<number | null>(null);
 
@@ -520,6 +532,18 @@ export default function App() {
     setIsBusy(false);
   }, []);
 
+  const revokePreviewUrl = useCallback((url?: string) => {
+    if (!url) return;
+    if (previewUrlsRef.current.has(url)) {
+      previewUrlsRef.current.delete(url);
+    }
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      // Ignore URL revocation errors
+    }
+  }, []);
+
   useEffect(() => {
     return () => {
       if (copyTimerRef.current !== null) {
@@ -536,6 +560,14 @@ export default function App() {
       if (mediaStreamRef.current) {
         mediaStreamRef.current.getTracks().forEach((t) => t.stop());
       }
+      previewUrlsRef.current.forEach((url) => {
+        try {
+          URL.revokeObjectURL(url);
+        } catch {
+          // Ignore URL revocation errors
+        }
+      });
+      previewUrlsRef.current.clear();
     };
   }, [stopActiveStreams, stopAudio]);
 
@@ -546,6 +578,43 @@ export default function App() {
 
   const isChatView = view === 'home' || view === 'project';
   const isCurrentChatBusy = isBusy;
+
+  useEffect(() => {
+    if (!attMenuOpen) return;
+    const handleOutside = (event: PointerEvent) => {
+      if (attMenuRef.current && !attMenuRef.current.contains(event.target as Node)) {
+        setAttMenuOpen(false);
+      }
+    };
+    const handleKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setAttMenuOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', handleOutside);
+    document.addEventListener('keydown', handleKey);
+    return () => {
+      document.removeEventListener('pointerdown', handleOutside);
+      document.removeEventListener('keydown', handleKey);
+    };
+  }, [attMenuOpen]);
+
+  useEffect(() => {
+    if (isCurrentChatBusy || isPreparingFiles || !isChatView) {
+      setAttMenuOpen(false);
+    }
+  }, [isCurrentChatBusy, isPreparingFiles, isChatView]);
+
+  useEffect(() => {
+    if (!previewAtt) return;
+    const handleKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setPreviewAtt(null);
+      }
+    };
+    document.addEventListener('keydown', handleKey);
+    return () => document.removeEventListener('keydown', handleKey);
+  }, [previewAtt]);
 
   const navigate = useCallback(
     (nextView: ViewType, nextArg: string | null = null) => {
@@ -1108,6 +1177,9 @@ export default function App() {
 
     setInputText('');
     setPendingAttachments([]);
+    setAttMenuOpen(false);
+    setPreviewAtt(null);
+    attachmentsToSend.forEach((a) => revokePreviewUrl(a.previewUrl));
     setIsBusy(true);
     window.requestAnimationFrame(scrollDown);
 
@@ -1997,7 +2069,7 @@ export default function App() {
     }
   };
 
-  const handleAttachFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleGalleryAttach = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const selectedFiles = Array.from(e.target.files || []);
     e.target.value = '';
     if (selectedFiles.length === 0) return;
@@ -2018,75 +2090,45 @@ export default function App() {
     let videoCount = current.filter(
       (a) => a.kind === 'video' || (!a.kind && a.mimeType.startsWith('video/'))
     ).length;
-    let hasMedia = imageCount > 0 || videoCount > 0;
-    let addedDoc = false;
+
+    let activeMediaKind: 'image' | 'video' | null =
+      imageCount > 0 ? 'image' : videoCount > 0 ? 'video' : null;
+    let mixedMedia = false;
     let warningMsg = '';
 
     setIsPreparingFiles(true);
     try {
       for (const file of selectedFiles) {
         const classified = classifySelectedFile(file);
+        const fileType = (file.type || '').toLowerCase();
+        const inferredMediaKind: 'image' | 'video' | null =
+          classified.kind === 'image' || fileType.startsWith('image/')
+            ? 'image'
+            : classified.kind === 'video' || fileType.startsWith('video/')
+              ? 'video'
+              : null;
+
+        if (!inferredMediaKind) {
+          warningMsg =
+            classified.kind === 'unsupported'
+              ? classified.reason
+              : 'گیلری سے صرف تصاویر یا ویڈیوز منتخب کریں۔';
+          continue;
+        }
+
+        if (!activeMediaKind) {
+          activeMediaKind = inferredMediaKind;
+        } else if (activeMediaKind !== inferredMediaKind) {
+          mixedMedia = true;
+          continue;
+        }
 
         if (classified.kind === 'unsupported') {
           warningMsg = classified.reason;
           continue;
         }
 
-        if (classified.kind === 'zip') {
-          if (hasMedia || addedDoc || selectedFiles.length > 1) {
-            warningMsg = 'ZIP فائل کو دوسری فائلوں کے ساتھ نہیں بھیجا جا سکتا، اسے اکیلے بھیجیں۔';
-            continue;
-          }
-          if (file.size > MAX_ZIP_BYTES) {
-            warningMsg = 'ZIP فائل کا سائز 20 MB سے زیادہ نہیں ہونا چاہیے۔';
-            continue;
-          }
-          const zipAtt: Attachment = {
-            id: uid(),
-            kind: 'zip',
-            name: file.name,
-            mimeType: classified.mimeType,
-            data: '',
-            size: file.size,
-            isZip: true,
-            file,
-          };
-          setPendingAttachments((prev) => (prev.length === 0 ? [zipAtt] : prev));
-          break;
-        }
-
-        if (classified.kind === 'document') {
-          if (hasMedia || addedDoc || current.length > 0) {
-            warningMsg = 'PDF یا ٹیکسٹ فائل ایک وقت میں ایک ہی بھیجی جا سکتی ہے۔';
-            continue;
-          }
-          if (file.size > MAX_FILE_BYTES) {
-            warningMsg = 'فائل کا سائز 12 MB سے زیادہ نہیں ہونا چاہیے۔';
-            continue;
-          }
-          try {
-            const base64 = await readFileAsBase64(file);
-            addedDoc = true;
-            const docAtt: Attachment = {
-              id: uid(),
-              kind: 'document',
-              name: file.name,
-              mimeType: classified.mimeType,
-              data: base64,
-              size: file.size,
-            };
-            setPendingAttachments((prev) => (prev.length === 0 ? [docAtt] : prev));
-          } catch {
-            warningMsg = 'فائل پڑھی نہیں جا سکی۔';
-          }
-          continue;
-        }
-
         if (classified.kind === 'image') {
-          if (addedDoc) {
-            warningMsg = 'PDF یا ٹیکسٹ فائل ایک وقت میں ایک ہی بھیجی جا سکتی ہے۔';
-            continue;
-          }
           if (file.size > MAX_IMAGE_BYTES) {
             warningMsg = 'تصویر کا سائز 15 MB سے زیادہ نہیں ہونا چاہیے۔';
             continue;
@@ -2098,7 +2140,6 @@ export default function App() {
           try {
             const resized = await resizeImageToJpegBase64(file);
             imageCount++;
-            hasMedia = true;
             const imgAtt: Attachment = {
               id: uid(),
               kind: 'image',
@@ -2110,7 +2151,18 @@ export default function App() {
             setPendingAttachments((prev) => {
               const prevImages = prev.filter((a) => a.kind === 'image').length;
               if (prevImages >= MAX_IMAGES_PER_MSG) return prev;
-              if (prev.some((a) => a.isZip || a.kind === 'zip' || a.kind === 'document')) return prev;
+              if (
+                prev.some(
+                  (a) =>
+                    a.isZip ||
+                    a.kind === 'zip' ||
+                    a.kind === 'document' ||
+                    a.kind === 'video' ||
+                    (!a.kind && a.mimeType.startsWith('video/'))
+                )
+              ) {
+                return prev;
+              }
               return [...prev, imgAtt];
             });
           } catch {
@@ -2120,10 +2172,6 @@ export default function App() {
         }
 
         if (classified.kind === 'video') {
-          if (addedDoc) {
-            warningMsg = 'PDF یا ٹیکسٹ فائل ایک وقت میں ایک ہی بھیجی جا سکتی ہے۔';
-            continue;
-          }
           if (file.size > MAX_VIDEO_BYTES) {
             warningMsg = 'ویڈیو کا سائز 100 MB سے زیادہ نہیں ہونا چاہیے۔';
             continue;
@@ -2133,7 +2181,8 @@ export default function App() {
             continue;
           }
           videoCount++;
-          hasMedia = true;
+          const previewUrl = URL.createObjectURL(file);
+          previewUrlsRef.current.add(previewUrl);
           const vidAtt: Attachment = {
             id: uid(),
             kind: 'video',
@@ -2142,19 +2191,115 @@ export default function App() {
             data: '',
             size: file.size,
             file,
+            previewUrl,
           };
           setPendingAttachments((prev) => {
             const prevVideos = prev.filter((a) => a.kind === 'video').length;
-            if (prevVideos >= MAX_VIDEOS_PER_MSG) return prev;
-            if (prev.some((a) => a.isZip || a.kind === 'zip' || a.kind === 'document')) return prev;
+            if (prevVideos >= MAX_VIDEOS_PER_MSG) {
+              revokePreviewUrl(previewUrl);
+              return prev;
+            }
+            if (
+              prev.some(
+                (a) =>
+                  a.isZip ||
+                  a.kind === 'zip' ||
+                  a.kind === 'document' ||
+                  a.kind === 'image' ||
+                  (!a.kind && a.mimeType.startsWith('image/'))
+              )
+            ) {
+              revokePreviewUrl(previewUrl);
+              return prev;
+            }
             return [...prev, vidAtt];
           });
         }
       }
 
-      if (warningMsg) {
+      if (mixedMedia) {
+        toast('ایک پیغام میں یا تصویریں یا ویڈیوز بھیجیں۔');
+      } else if (warningMsg) {
         toast(warningMsg);
       }
+    } finally {
+      setIsPreparingFiles(false);
+    }
+  };
+
+  const handleFilesAttach = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const selectedFiles = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (selectedFiles.length === 0) return;
+
+    const current = pendingAttachmentsRef.current;
+    if (current.some((a) => a.isZip || a.kind === 'zip')) {
+      toast('ZIP فائل اکیلی بھیجی جا سکتی ہے۔ پہلے موجودہ فائل ہٹائیں۔');
+      return;
+    }
+    if (current.some((a) => a.kind === 'document')) {
+      toast('PDF یا ٹیکسٹ فائل ایک وقت میں ایک ہی بھیجی جا سکتی ہے۔');
+      return;
+    }
+
+    const file = selectedFiles[0];
+    const classified = classifySelectedFile(file);
+
+    if (classified.kind !== 'zip' && classified.kind !== 'document') {
+      toast(
+        classified.kind === 'unsupported'
+          ? classified.reason
+          : 'براہ کرم PDF، ٹیکسٹ یا ZIP فائل منتخب کریں۔'
+      );
+      return;
+    }
+
+    if (classified.kind === 'zip') {
+      if (current.length > 0 || selectedFiles.length > 1) {
+        toast('ZIP فائل کو دوسری فائلوں کے ساتھ نہیں بھیجا جا سکتا، اسے اکیلے بھیجیں۔');
+        return;
+      }
+      if (file.size > MAX_ZIP_BYTES) {
+        toast('ZIP فائل کا سائز 20 MB سے زیادہ نہیں ہونا چاہیے۔');
+        return;
+      }
+      const zipAtt: Attachment = {
+        id: uid(),
+        kind: 'zip',
+        name: file.name,
+        mimeType: classified.mimeType,
+        data: '',
+        size: file.size,
+        isZip: true,
+        file,
+      };
+      setPendingAttachments((prev) => (prev.length === 0 ? [zipAtt] : prev));
+      return;
+    }
+
+    if (current.length > 0) {
+      toast('PDF یا ٹیکسٹ فائل ایک وقت میں ایک ہی بھیجی جا سکتی ہے۔');
+      return;
+    }
+    if (file.size > MAX_FILE_BYTES) {
+      toast('فائل کا سائز 12 MB سے زیادہ نہیں ہونا چاہیے۔');
+      return;
+    }
+
+    setIsPreparingFiles(true);
+    try {
+      const base64 = await readFileAsBase64(file);
+      const docAtt: Attachment = {
+        id: uid(),
+        kind: 'document',
+        name: file.name,
+        mimeType: classified.mimeType,
+        data: base64,
+        size: file.size,
+      };
+      setPendingAttachments((prev) => (prev.length === 0 ? [docAtt] : prev));
+    } catch {
+      toast('فائل پڑھی نہیں جا سکی۔');
     } finally {
       setIsPreparingFiles(false);
     }
@@ -2667,46 +2812,127 @@ export default function App() {
           <div className="dock" id="dock">
             {pendingAttachments.length > 0 && (
               <div className="att-bar">
-                {pendingAttachments.map((att, idx) => (
-                  <div className="att-chip" key={att.id || `${att.name}-${idx}`}>
-                    <span className="att-chip-name" title={att.name}>
-                      {att.name}
-                    </span>
-                    <button
-                      className="att-chip-rm"
-                      aria-label="Remove attachment"
-                      onClick={() =>
-                        setPendingAttachments((prev) =>
-                          prev.filter((item, itemIdx) =>
-                            att.id ? item.id !== att.id : itemIdx !== idx
-                          )
-                        )
-                      }
-                    >
-                      <Icon name="x" />
-                    </button>
-                  </div>
-                ))}
+                {pendingAttachments.map((att, idx) => {
+                  const attKind =
+                    att.kind ||
+                    (att.mimeType.startsWith('image/')
+                      ? 'image'
+                      : att.mimeType.startsWith('video/')
+                        ? 'video'
+                        : att.isZip
+                          ? 'zip'
+                          : 'document');
+                  return (
+                    <div className="att-chip" key={att.id || `${att.name}-${idx}`}>
+                      <button
+                        type="button"
+                        className="att-chip-btn"
+                        title={att.name}
+                        onClick={() => setPreviewAtt(att)}
+                      >
+                        {attKind === 'image' && att.data ? (
+                          <img
+                            className="att-chip-thumb"
+                            src={`data:${att.mimeType};base64,${att.data}`}
+                            alt=""
+                          />
+                        ) : attKind === 'video' && att.previewUrl ? (
+                          <video
+                            className="att-chip-thumb"
+                            src={`${att.previewUrl}#t=0.1`}
+                            muted
+                            playsInline
+                            preload="metadata"
+                          />
+                        ) : (
+                          <span className="att-chip-icon">
+                            <Icon name="file" />
+                          </span>
+                        )}
+                        <span className="att-chip-name">{att.name}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="att-chip-rm"
+                        aria-label="Remove attachment"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          revokePreviewUrl(att.previewUrl);
+                          setPreviewAtt((cur) =>
+                            cur && (att.id ? cur.id === att.id : cur === att) ? null : cur
+                          );
+                          setPendingAttachments((prev) =>
+                            prev.filter((item, itemIdx) =>
+                              att.id ? item.id !== att.id : itemIdx !== idx
+                            )
+                          );
+                        }}
+                      >
+                        <Icon name="x" />
+                      </button>
+                    </div>
+                  );
+                })}
               </div>
             )}
             <div className="box">
-              <input
-                ref={fileInputRef}
-                type="file"
-                multiple
-                accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp,video/mp4,video/quicktime,video/webm,.mp4,.mov,.webm,application/pdf,text/*,.txt,.md,.csv,.json,.js,.ts,.tsx,.jsx,.py,.html,.css,.zip,application/zip,application/x-zip-compressed"
-                style={{ display: 'none' }}
-                onChange={handleAttachFile}
-              />
-              <button
-                className="tbtn"
-                id="attach"
-                aria-label="Attach file"
-                disabled={isCurrentChatBusy || isPreparingFiles}
-                onClick={() => fileInputRef.current?.click()}
-              >
-                <Icon name="plus" />
-              </button>
+              <div className="att-wrap" ref={attMenuRef}>
+                <input
+                  ref={galleryInputRef}
+                  type="file"
+                  accept="image/*,video/*"
+                  multiple
+                  style={{ display: 'none' }}
+                  onChange={handleGalleryAttach}
+                />
+                <input
+                  ref={filesInputRef}
+                  type="file"
+                  accept=".pdf,.txt,.zip,application/pdf,text/plain,application/zip"
+                  style={{ display: 'none' }}
+                  onChange={handleFilesAttach}
+                />
+                {attMenuOpen && (
+                  <div className="att-menu" role="menu" aria-label="Attachment options">
+                    <button
+                      type="button"
+                      className="att-menu-item"
+                      role="menuitem"
+                      onClick={() => {
+                        setAttMenuOpen(false);
+                        galleryInputRef.current?.click();
+                      }}
+                    >
+                      <Icon name="gallery" />
+                      <span dir="rtl">گیلری</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="att-menu-item"
+                      role="menuitem"
+                      onClick={() => {
+                        setAttMenuOpen(false);
+                        filesInputRef.current?.click();
+                      }}
+                    >
+                      <Icon name="file" />
+                      <span dir="rtl">فائلیں</span>
+                    </button>
+                  </div>
+                )}
+                <button
+                  type="button"
+                  className="tbtn"
+                  id="attach"
+                  aria-label="Attach file"
+                  aria-expanded={attMenuOpen}
+                  aria-haspopup="menu"
+                  disabled={isCurrentChatBusy || isPreparingFiles}
+                  onClick={() => setAttMenuOpen((prev) => !prev)}
+                >
+                  <Icon name="plus" />
+                </button>
+              </div>
               <textarea
                 ref={textareaRef}
                 id="input"
@@ -2761,6 +2987,107 @@ export default function App() {
           </div>
         )}
       </main>
+
+      {previewAtt &&
+        (() => {
+          const previewKind =
+            previewAtt.kind ||
+            (previewAtt.mimeType.startsWith('image/')
+              ? 'image'
+              : previewAtt.mimeType.startsWith('video/')
+                ? 'video'
+                : previewAtt.isZip
+                  ? 'zip'
+                  : 'document');
+
+          if (previewKind === 'image') {
+            return (
+              <div
+                className="preview-backdrop preview-backdrop-image"
+                role="dialog"
+                aria-modal="true"
+                aria-label={previewAtt.name}
+                onClick={() => setPreviewAtt(null)}
+              >
+                <img
+                  className="preview-img-full"
+                  src={`data:${previewAtt.mimeType};base64,${previewAtt.data}`}
+                  alt={previewAtt.name}
+                />
+              </div>
+            );
+          }
+
+          if (previewKind === 'video') {
+            return (
+              <div
+                className="preview-backdrop"
+                role="dialog"
+                aria-modal="true"
+                aria-label={previewAtt.name}
+                onClick={() => setPreviewAtt(null)}
+              >
+                <div className="preview-card" onClick={(e) => e.stopPropagation()}>
+                  <div className="preview-head">
+                    <span className="preview-title" title={previewAtt.name}>
+                      {previewAtt.name}
+                    </span>
+                    <button
+                      type="button"
+                      className="preview-close"
+                      aria-label="Close preview"
+                      onClick={() => setPreviewAtt(null)}
+                    >
+                      <Icon name="x" />
+                    </button>
+                  </div>
+                  {previewAtt.previewUrl && (
+                    <video
+                      className="preview-video"
+                      src={previewAtt.previewUrl}
+                      controls
+                      autoPlay
+                      playsInline
+                    />
+                  )}
+                </div>
+              </div>
+            );
+          }
+
+          return (
+            <div
+              className="preview-backdrop"
+              role="dialog"
+              aria-modal="true"
+              aria-label={previewAtt.name}
+              onClick={() => setPreviewAtt(null)}
+            >
+              <div className="preview-card" onClick={(e) => e.stopPropagation()}>
+                <div className="preview-head">
+                  <span className="preview-title">File preview</span>
+                  <button
+                    type="button"
+                    className="preview-close"
+                    aria-label="Close preview"
+                    onClick={() => setPreviewAtt(null)}
+                  >
+                    <Icon name="x" />
+                  </button>
+                </div>
+                <div className="preview-file-info">
+                  <div className="preview-file-icon">
+                    <Icon name="file" />
+                  </div>
+                  <div className="preview-file-meta">
+                    <div className="preview-file-name">{previewAtt.name}</div>
+                    <div className="preview-file-size">{formatFileSize(previewAtt.size)}</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
 
       <div className={`toast${toastVisible ? ' show' : ''}`} id="toast">
         {toastMsg}

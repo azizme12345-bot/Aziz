@@ -15,7 +15,9 @@ export type IconName =
   | 'share-box'
   | 'thumbs-up'
   | 'thumbs-down'
-  | 'refresh';
+  | 'refresh'
+  | 'gallery'
+  | 'file';
 
 export const Icon: React.FC<{ name: IconName; filled?: boolean }> = ({ name, filled = false }) => {
   return (
@@ -106,6 +108,20 @@ export const Icon: React.FC<{ name: IconName; filled?: boolean }> = ({ name, fil
           <path d="M21 3v5h-5" />
           <path d="M21 12a9 9 0 0 1-15.36 6.36L3 16" />
           <path d="M3 21v-5h5" />
+        </>
+      )}
+      {name === 'gallery' && (
+        <>
+          <rect x="3" y="4" width="18" height="16" rx="2.5" />
+          <circle cx="8.5" cy="9.5" r="1.5" />
+          <path d="m21 15-4.5-4.5a1.5 1.5 0 0 0-2.1 0L6 19" />
+        </>
+      )}
+      {name === 'file' && (
+        <>
+          <path d="M14 2H7a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7Z" />
+          <path d="M14 2v5h5" />
+          <path d="M9 13h6M9 17h4" />
         </>
       )}
     </svg>
