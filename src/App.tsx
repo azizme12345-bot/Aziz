@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { FormattedText } from './components/FormattedText';
 import { Icon } from './components/Icons';
 import {
+  CHAT_MODELS,
   DAILY_LIMIT,
   DAILY_LIMIT_ENABLED,
   FRIENDLY_ERRORS,
@@ -19,6 +20,7 @@ import {
   MAX_ZIP_BYTES,
   PAGES,
   TRANSCRIBE_TIMEOUT_MS,
+  type ChatModel,
 } from './constants';
 import type {
   Attachment,
@@ -34,10 +36,12 @@ import {
   getMessagesLeft,
   incrementUsage,
   kv,
+  loadChatModel,
   loadLastOpen,
   loadSavedChats,
   loadSavedProjects,
   loadUserProfile,
+  saveChatModel,
   saveChatsSafe,
   saveLastOpen,
   saveProjectsSafe,
@@ -371,6 +375,7 @@ export default function App() {
   const [prefs, setPrefs] = useState<Prefs>(() =>
     kv.get<Prefs>('aziz-prefs', { lang: 'auto', theme: 'light' })
   );
+  const [chatModel, setChatModel] = useState<ChatModel>(() => loadChatModel());
   const [projects, setProjects] = useState<Project[]>(initialState.projects);
   const [homeChats, setHomeChats] = useState<HomeChat[]>(initialState.homeChats);
   const [activeHomeId, setActiveHomeId] = useState<string | null>(initialState.activeHomeId);
@@ -1259,6 +1264,7 @@ export default function App() {
           envFiles: extracted.envFiles,
           skippedItems: extracted.skippedItems,
           omittedFiles: extracted.omittedFiles,
+          model: chatModel,
         }),
         targetView,
         targetId,
@@ -1561,6 +1567,7 @@ export default function App() {
         .slice(-MAX_CONTEXT_MESSAGES);
 
       return JSON.stringify({
+        model: chatModel,
         defaultLang: prefs.lang,
         userProfile: profileToSend || undefined,
         messages: recentMessages.map((m) => {
@@ -1672,6 +1679,7 @@ export default function App() {
     await streamSseRequest({
       url: '/api/chat',
       body: JSON.stringify({
+        model: chatModel,
         defaultLang: prefs.lang,
         userProfile: profileToSend || undefined,
         messages: recentMessages.map((m) => {
@@ -2795,6 +2803,26 @@ export default function App() {
                       >
                         <option value="light">Light</option>
                         <option value="dark">Dark</option>
+                      </select>
+                    </div>
+                    <div className="row">
+                      <span dir="rtl">AI ماڈل</span>
+                      <select
+                        className="sel"
+                        id="chatModel"
+                        aria-label="AI ماڈل"
+                        value={chatModel}
+                        onChange={(e) => {
+                          const saved = saveChatModel(e.target.value);
+                          setChatModel(saved);
+                          toast('Saved');
+                        }}
+                      >
+                        {CHAT_MODELS.map((m) => (
+                          <option key={m} value={m}>
+                            {m}
+                          </option>
+                        ))}
                       </select>
                     </div>
                     {DAILY_LIMIT_ENABLED && (

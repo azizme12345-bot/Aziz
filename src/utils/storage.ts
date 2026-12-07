@@ -1,4 +1,11 @@
-import { DAILY_LIMIT, MAX_SAVED_CHATS, RTL } from '../constants';
+import {
+  CHAT_MODELS,
+  DAILY_LIMIT,
+  DEFAULT_CHAT_MODEL,
+  MAX_SAVED_CHATS,
+  RTL,
+  type ChatModel,
+} from '../constants';
 import type {
   ChatMessage,
   HomeChat,
@@ -11,6 +18,7 @@ const CHATS_KEY = 'aziz-chats';
 const PROJECTS_KEY = 'aziz-projects';
 const LAST_OPEN_KEY = 'aziz-last-open';
 const USER_PROFILE_KEY = 'aziz-user-profile';
+const CHAT_MODEL_KEY = 'aziz-chat-model';
 
 export const kv = {
   get<T>(k: string, d: T): T {
@@ -243,4 +251,28 @@ export function saveUserProfile(text: string): string {
     // Ignore storage quota errors cleanly
   }
   return clean;
+}
+
+export function loadChatModel(): ChatModel {
+  try {
+    const raw = localStorage.getItem(CHAT_MODEL_KEY);
+    if (raw && (CHAT_MODELS as readonly string[]).includes(raw)) {
+      return raw as ChatModel;
+    }
+  } catch {
+    // Ignore storage read errors cleanly
+  }
+  return DEFAULT_CHAT_MODEL;
+}
+
+export function saveChatModel(model: string): ChatModel {
+  const valid: ChatModel = (CHAT_MODELS as readonly string[]).includes(model)
+    ? (model as ChatModel)
+    : DEFAULT_CHAT_MODEL;
+  try {
+    localStorage.setItem(CHAT_MODEL_KEY, valid);
+  } catch {
+    // Ignore storage write errors cleanly
+  }
+  return valid;
 }

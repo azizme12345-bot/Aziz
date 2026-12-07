@@ -5,14 +5,22 @@ import os from 'os';
 import path from 'path';
 import { GoogleGenAI, ThinkingLevel, createPartFromUri } from '@google/genai';
 
-export const MODELS = ['gemini-3.1-flash', 'gemini-3.5-flash'] as const;
+export const CHAT_MODELS = [
+  'gemini-3.5-flash',
+  'gemini-3.8-flash',
+  'gemini-3.1-flash-lite',
+] as const;
+export type ChatModel = (typeof CHAT_MODELS)[number];
+const DEFAULT_CHAT_MODEL: ChatModel = 'gemini-3.5-flash';
+const TRANSCRIBE_MODELS = ['gemini-3.1-flash', 'gemini-3.5-flash'] as const;
 export const TTS_MODELS = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'] as const;
 const RETRY_DELAYS_MS = [1000, 2000];
 const RETRYABLE_STATUSES = new Set([503, 429]);
 
 export const URDU_ERRORS = {
-  OVERLOADED: 'ابھی سرور پر رش ہے۔ تھوڑی دیر بعد دوبارہ کوشش کریں۔',
-  MODEL_NOT_FOUND: 'یہ AI ماڈل فی الحال دستیاب نہیں۔',
+  OVERLOADED:
+    'ابھی سرور پر رش ہے۔ Settings میں دوسرا ماڈل چن کر دیکھیں یا تھوڑی دیر بعد دوبارہ کوشش کریں۔',
+  MODEL_NOT_FOUND: 'یہ AI ماڈل فی الحال دستیاب نہیں۔ Settings میں کوئی دوسرا ماڈل چنیں۔',
   AUTH_ERROR: 'API key درست نہیں ہے یا اس کی اجازت نہیں ہے۔',
   NETWORK_ERROR: 'انٹرنیٹ کنکشن چیک کریں اور دوبارہ کوشش کریں۔',
   UNKNOWN: 'کچھ مسئلہ ہو گیا۔ دوبارہ کوشش کریں۔',
@@ -344,6 +352,13 @@ async function callWithRetry<T>(
     }
   }
   throw lastError;
+}
+
+function resolveChatModel(candidate: unknown): ChatModel {
+  if (typeof candidate === 'string' && (CHAT_MODELS as readonly string[]).includes(candidate)) {
+    return candidate as ChatModel;
+  }
+  return DEFAULT_CHAT_MODEL;
 }
 
 async function callModelsWithFallback<T>(
@@ -954,14 +969,17 @@ export async function handleChat(req: ApiRequest, res: ServerResponse): Promise<
 
   let sseStarted = false;
   let sentAnyChunk = false;
+  let chosenModel: ChatModel = DEFAULT_CHAT_MODEL;
 
   try {
     const body = await readJsonBody<{
       messages?: ChatMessagePayload[];
       defaultLang?: string;
       userProfile?: string;
+      model?: string;
     }>(req);
-    const { messages, defaultLang, userProfile } = body;
+    const { messages, defaultLang, userProfile, model: requestedModel } = body;
+    chosenModel = resolveChatModel(requestedModel);
 
     if (!Array.isArray(messages) || messages.length === 0) {
       sendJson(res, 400, { error: URDU_ERRORS.UNKNOWN, errorCode: 'UNKNOWN' });
@@ -984,13 +1002,12 @@ export async function handleChat(req: ApiRequest, res: ServerResponse): Promise<
     initSseHeaders(res);
     sseStarted = true;
 
-    await callModelsWithFallback(
-      MODELS,
-      async (model) => {
-        await runWithLowestThinking(
+    await callWithRetry(
+      () =>
+        runWithLowestThinking(
           async (thinkingLevel) => {
             const stream = await ai.models.generateContentStream({
-              model,
+              model: chosenModel,
               contents,
               config: {
                 systemInstruction,
@@ -1015,8 +1032,7 @@ export async function handleChat(req: ApiRequest, res: ServerResponse): Promise<
             }
           },
           () => !sentAnyChunk && !isAborted()
-        );
-      },
+        ),
       isAborted,
       () => !sentAnyChunk
     );
@@ -1030,7 +1046,7 @@ export async function handleChat(req: ApiRequest, res: ServerResponse): Promise<
       if (!res.writableEnded) res.end();
       return;
     }
-    console.error('[AZIZ AI /api/chat error]:', err);
+    console.error(`[AZIZ AI /api/chat error] (model=${chosenModel}):`, err);
     const mapped = mapErrorToFriendlyResponse(err);
     if (sseStarted) {
       sendSseEvent(res, 'error', {
@@ -1058,6 +1074,7 @@ export async function handleAnalyzeZip(req: ApiRequest, res: ServerResponse): Pr
   const isAborted = attachAbortWatcher(res);
   let sseStarted = false;
   let sentAnyChunk = false;
+  let chosenModel: ChatModel = DEFAULT_CHAT_MODEL;
 
   try {
     const body = await readJsonBody<{
@@ -1067,8 +1084,10 @@ export async function handleAnalyzeZip(req: ApiRequest, res: ServerResponse): Pr
       envFiles?: string[];
       skippedItems?: SkippedItemPayload[];
       omittedFiles?: string[];
+      model?: string;
     }>(req);
 
+    chosenModel = resolveChatModel(body.model);
     const promptBody = buildZipPromptBody(body);
     if (!promptBody) {
       sendJson(res, 400, { error: URDU_ERRORS.UNKNOWN, errorCode: 'UNKNOWN' });
@@ -1082,11 +1101,10 @@ export async function handleAnalyzeZip(req: ApiRequest, res: ServerResponse): Pr
 
     const systemInstruction = buildZipAnalysisSystemInstruction();
 
-    await callModelsWithFallback(
-      MODELS,
-      async (model) => {
+    await callWithRetry(
+      async () => {
         const stream = await ai.models.generateContentStream({
-          model,
+          model: chosenModel,
           contents: promptBody,
           config: { systemInstruction },
         });
@@ -1119,7 +1137,7 @@ export async function handleAnalyzeZip(req: ApiRequest, res: ServerResponse): Pr
       if (!res.writableEnded) res.end();
       return;
     }
-    console.error('[AZIZ AI /api/analyze-zip error]:', err);
+    console.error(`[AZIZ AI /api/analyze-zip error] (model=${chosenModel}):`, err);
     const mapped = mapErrorToFriendlyResponse(err);
     if (sseStarted) {
       sendSseEvent(res, 'error', {
@@ -1177,7 +1195,7 @@ export async function handleTranscribe(req: ApiRequest, res: ServerResponse): Pr
 
     const ai = getAI();
     const response = await callModelsWithFallback(
-      MODELS,
+      TRANSCRIBE_MODELS,
       (model) =>
         runWithLowestThinking(
           (thinkingLevel) =>

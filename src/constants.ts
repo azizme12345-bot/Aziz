@@ -13,11 +13,19 @@ export const MAX_ZIP_TEXT_CHARS = 300_000;
 export const MAX_USER_PROFILE_CHARS = 3000;
 export const MAX_CONTEXT_MESSAGES = 12;
 export const TRANSCRIBE_TIMEOUT_MS = 15_000;
+export const CHAT_MODELS = [
+  'gemini-3.5-flash',
+  'gemini-3.8-flash',
+  'gemini-3.1-flash-lite',
+] as const;
+export type ChatModel = (typeof CHAT_MODELS)[number];
+export const DEFAULT_CHAT_MODEL: ChatModel = 'gemini-3.5-flash';
 export const RTL = /[\u0600-\u06FF]/;
 
 export const FRIENDLY_ERRORS = {
-  OVERLOADED: 'ابھی سرور پر رش ہے۔ تھوڑی دیر بعد دوبارہ کوشش کریں۔',
-  MODEL_NOT_FOUND: 'یہ AI ماڈل فی الحال دستیاب نہیں۔',
+  OVERLOADED:
+    'ابھی سرور پر رش ہے۔ Settings میں دوسرا ماڈل چن کر دیکھیں یا تھوڑی دیر بعد دوبارہ کوشش کریں۔',
+  MODEL_NOT_FOUND: 'یہ AI ماڈل فی الحال دستیاب نہیں۔ Settings میں کوئی دوسرا ماڈل چنیں۔',
   AUTH_ERROR: 'API key درست نہیں ہے یا اس کی اجازت نہیں ہے۔',
   NETWORK_ERROR: 'انٹرنیٹ کنکشن چیک کریں اور دوبارہ کوشش کریں۔',
   TRANSCRIBE_TIMEOUT: 'آواز لکھنے میں دیر ہو رہی ہے۔ دوبارہ کوشش کریں۔',
