@@ -328,6 +328,88 @@ function formatFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2).replace(/\.?0+$/, '')} MB`;
 }
 
+async function runZipBatchSse(body: string, signal: AbortSignal): Promise<string> {
+  const res = await fetch('/api/analyze-zip', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    signal,
+    body,
+  });
+
+  if (!res.ok) {
+    const errData = await safeReadJson<ApiErrorPayload>(res);
+    throw new Error(resolveClientErrorMessage(res, errData, null));
+  }
+
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  if (!res.body || contentType.includes('application/json')) {
+    const jsonFallback = await safeReadJson<ApiErrorPayload>(res);
+    throw new Error(resolveClientErrorMessage(res, jsonFallback, null));
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let sseBuffer = '';
+  let text = '';
+  let terminalError: string | null = null;
+
+  const processBlock = (block: string) => {
+    const lines = block.split('\n');
+    let eventName = 'message';
+    const dataLines: string[] = [];
+    for (const rawLine of lines) {
+      const line = rawLine.trimEnd();
+      if (!line || line.startsWith(':')) continue;
+      if (line.startsWith('event:')) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (dataLines.length === 0) return;
+    let parsed: (ApiErrorPayload & { text?: string }) | null = null;
+    try {
+      parsed = JSON.parse(dataLines.join('\n')) as ApiErrorPayload & { text?: string };
+    } catch {
+      return;
+    }
+    if (eventName === 'chunk' && typeof parsed?.text === 'string') {
+      text += parsed.text;
+    } else if (eventName === 'error') {
+      terminalError = resolveClientErrorMessage(res, parsed, null);
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (signal.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    if (done) break;
+    sseBuffer += decoder.decode(value, { stream: true });
+    let sepIdx = sseBuffer.indexOf('\n\n');
+    while (sepIdx !== -1) {
+      const block = sseBuffer.slice(0, sepIdx);
+      sseBuffer = sseBuffer.slice(sepIdx + 2);
+      processBlock(block);
+      sepIdx = sseBuffer.indexOf('\n\n');
+    }
+  }
+
+  sseBuffer += decoder.decode();
+  if (sseBuffer.trim()) {
+    processBlock(sseBuffer);
+  }
+
+  if (terminalError) {
+    throw new Error(terminalError);
+  }
+  if (!text.trim()) {
+    throw new Error(FRIENDLY_ERRORS.UNKNOWN);
+  }
+  return text.trim();
+}
+
 function getInitialSessionState() {
   const projects = loadSavedProjects();
   const homeChats = loadSavedChats();
@@ -1232,7 +1314,7 @@ export default function App() {
         return;
       }
 
-      if (extracted.files.length === 0) {
+      if (extracted.manifest.length === 0) {
         updateActiveMessages(
           targetView,
           targetId,
@@ -1241,7 +1323,7 @@ export default function App() {
               m.id === botId
                 ? {
                     ...m,
-                    text: 'اس ZIP فائل میں تجزیے کے لیے کوئی قابلِ مطالعہ کوڈ یا ٹیکسٹ فائل نہیں ملی۔',
+                    text: 'اس ZIP فائل میں تجزیے کے لیے کوئی قابلِ مطالعہ فائل نہیں ملی۔',
                     done: true,
                     isError: true,
                     statusNote: undefined,
@@ -1255,16 +1337,140 @@ export default function App() {
         return;
       }
 
+      const totalFileCount = extracted.manifest.length;
+      let batches = extracted.batches;
+
+      const buildSinglePayloadString = () =>
+        JSON.stringify({
+          mode: 'single',
+          zipName: extracted.zipName,
+          userPrompt: text,
+          model: chatModel,
+          files: batches[0] || [],
+          manifest: extracted.manifest,
+          envReports: extracted.envReports,
+          images: extracted.images,
+          precomputed: extracted.precomputed,
+        });
+
+      // Keep single HTTP body comfortably under serverless limits by splitting if > 3.6 MB
+      if (batches.length === 1 && batches[0].length > 1 && buildSinglePayloadString().length > 3_600_000) {
+        const mid = Math.ceil(batches[0].length / 2);
+        batches = [batches[0].slice(0, mid), batches[0].slice(mid)];
+      }
+
+      const batchCount = Math.max(1, batches.length);
+
+      if (batches.length <= 1) {
+        updateActiveMessages(targetView, targetId, (msgs) =>
+          msgs.map((m) =>
+            m.id === botId
+              ? {
+                  ...m,
+                  statusNote: `ZIP analyze ho rahi hai... (${totalFileCount} فائلیں، ${batchCount} بیچ)`,
+                }
+              : m
+          )
+        );
+
+        await streamSseRequest({
+          url: '/api/analyze-zip',
+          body: buildSinglePayloadString(),
+          targetView,
+          targetId,
+          botId,
+          chatTitle,
+          controller,
+        });
+        return;
+      }
+
+      const batchResults: string[] = [];
+      try {
+        for (let i = 0; i < batches.length; i++) {
+          if (controller.signal.aborted) {
+            throw new DOMException('Aborted', 'AbortError');
+          }
+          updateActiveMessages(targetView, targetId, (msgs) =>
+            msgs.map((m) =>
+              m.id === botId
+                ? {
+                    ...m,
+                    statusNote: `ZIP analyze ho rahi hai... (${totalFileCount} فائلیں، ${batchCount} بیچز — بیچ ${i + 1}/${batchCount})`,
+                  }
+                : m
+            )
+          );
+
+          const batchText = await runZipBatchSse(
+            JSON.stringify({
+              mode: 'batch',
+              zipName: extracted.zipName,
+              userPrompt: text,
+              model: chatModel,
+              batchIndex: i + 1,
+              totalBatches: batchCount,
+              files: batches[i],
+            }),
+            controller.signal
+          );
+          batchResults.push(batchText);
+        }
+      } catch (err) {
+        if ((err as Error)?.name === 'AbortError' || controller.signal.aborted) {
+          updateActiveMessages(targetView, targetId, (msgs) => msgs.filter((m) => m.id !== botId));
+          finishPreparing();
+          return;
+        }
+        const errMsg =
+          err instanceof Error && KNOWN_URDU_ERRORS.has(err.message)
+            ? err.message
+            : resolveClientErrorMessage(null, null, err);
+        updateActiveMessages(
+          targetView,
+          targetId,
+          (msgs) =>
+            msgs.map((m) =>
+              m.id === botId
+                ? { ...m, text: errMsg, done: true, isError: true, statusNote: undefined }
+                : m
+            ),
+          true,
+          chatTitle
+        );
+        finishPreparing();
+        return;
+      }
+
+      if (controller.signal.aborted) {
+        updateActiveMessages(targetView, targetId, (msgs) => msgs.filter((m) => m.id !== botId));
+        finishPreparing();
+        return;
+      }
+
+      updateActiveMessages(targetView, targetId, (msgs) =>
+        msgs.map((m) =>
+          m.id === botId
+            ? {
+                ...m,
+                statusNote: `ZIP analyze ho rahi hai... (${totalFileCount} فائلیں، ${batchCount} بیچز — حتمی رپورٹ تیار ہو رہی ہے)`,
+              }
+            : m
+        )
+      );
+
       await streamSseRequest({
         url: '/api/analyze-zip',
         body: JSON.stringify({
+          mode: 'combine',
           zipName: extracted.zipName,
           userPrompt: text,
-          files: extracted.files,
-          envFiles: extracted.envFiles,
-          skippedItems: extracted.skippedItems,
-          omittedFiles: extracted.omittedFiles,
           model: chatModel,
+          batchResults,
+          manifest: extracted.manifest,
+          envReports: extracted.envReports,
+          images: extracted.images,
+          precomputed: extracted.precomputed,
         }),
         targetView,
         targetId,
@@ -2269,7 +2475,7 @@ export default function App() {
         return;
       }
       if (file.size > MAX_ZIP_BYTES) {
-        toast('ZIP فائل کا سائز 20 MB سے زیادہ نہیں ہونا چاہیے۔');
+        toast('ZIP فائل کا سائز 60 MB سے زیادہ نہیں ہونا چاہیے۔');
         return;
       }
       const zipAtt: Attachment = {

@@ -32,7 +32,8 @@ const MAX_VIDEO_BYTES = 100 * 1024 * 1024;
 const MAX_IMAGES_PER_MSG = 20;
 const MAX_VIDEOS_PER_MSG = 10;
 const MAX_AUDIO_BYTES = 20 * 1024 * 1024;
-const MAX_ZIP_TEXT_CHARS = 300_000;
+const MAX_ZIP_TEXT_CHARS = 800_000;
+const MAX_ZIP_IMAGES = 12;
 const MAX_USER_PROFILE_CHARS = 3000;
 const MAX_CONTEXT_MESSAGES = 12;
 const MAX_JSON_BODY_BYTES = 60 * 1024 * 1024;
@@ -79,11 +80,101 @@ interface ChatMessagePayload {
 interface ZipFilePayload {
   path: string;
   content: string;
+  sizeBytes?: number;
+  lines?: number;
+  chars?: number;
+  truncatedMiddle?: boolean;
 }
 
-interface SkippedItemPayload {
+interface ZipManifestItemPayload {
   path: string;
-  reason: string;
+  type: string;
+  category?: string;
+  sizeBytes: number;
+  lines?: number;
+  chars?: number;
+  width?: number;
+  height?: number;
+  truncatedMiddle?: boolean;
+  unreadable?: boolean;
+}
+
+interface ZipEnvReportPayload {
+  path: string;
+  sizeBytes?: number;
+  apiKeyStatus: string;
+}
+
+interface ZipImagePayload {
+  path: string;
+  mimeType: string;
+  data: string;
+  sizeBytes?: number;
+  width?: number;
+  height?: number;
+}
+
+interface ZipPrecomputedPayload {
+  totalFiles?: number;
+  skippedFoldersPresent?: string[];
+  sitemapUrls?: string[];
+  pages?: Array<{
+    source?: string;
+    pathOrRoute?: string;
+    wordCount?: number;
+    thin?: boolean;
+    similarTo?: string[];
+  }>;
+  imageUsages?: Array<{
+    path?: string;
+    fileName?: string;
+    sizeBytes?: number;
+    width?: number;
+    height?: number;
+    usedIn?: string[];
+  }>;
+  adsenseChecks?: {
+    hasAboutPage?: boolean;
+    hasContactPage?: boolean;
+    hasPrivacyPage?: boolean;
+    hasTermsPage?: boolean;
+    hasSitemap?: boolean;
+    hasRobotsTxt?: boolean;
+    hasAdsTxt?: boolean;
+    htmlPagesChecked?: Array<{
+      path?: string;
+      hasTitle?: boolean;
+      hasDescription?: boolean;
+      hasH1?: boolean;
+    }>;
+    codeMetaHints?: {
+      hasTitleTagOrDocTitle?: boolean;
+      hasMetaDescription?: boolean;
+      hasHomeH1?: boolean;
+    };
+  };
+  truncatedFiles?: Array<{
+    path?: string;
+    totalChars?: number;
+    headChars?: number;
+    tailChars?: number;
+  }>;
+  unreadableFiles?: Array<{ path?: string; reason?: string }>;
+}
+
+interface ZipAnalyzeRequestBody {
+  mode?: 'single' | 'batch' | 'combine';
+  zipName?: string;
+  userPrompt?: string;
+  model?: string;
+  batchIndex?: number;
+  totalBatches?: number;
+  files?: ZipFilePayload[];
+  batchResults?: string[];
+  manifest?: ZipManifestItemPayload[];
+  envReports?: ZipEnvReportPayload[];
+  images?: ZipImagePayload[];
+  precomputed?: ZipPrecomputedPayload;
 }
 
 class MissingApiKeyError extends Error {
@@ -535,29 +626,48 @@ function buildSystemInstruction(defaultLang: string, userProfile?: string): stri
   return lines.join('\n');
 }
 
+function buildZipBatchSystemInstruction(): string {
+  return [
+    'You are a careful senior software developer performing a read-only audit on ONE batch of files from an uploaded project archive.',
+    'Never modify or rewrite any file. Never invent problems or guess code not shown in this batch.',
+    'Extract and summarize concrete evidence from these files only:',
+    '1. Project purpose, tech stack, and architecture clues.',
+    '2. Pages/routes/HTML files found in this batch (addresses/routes, visible headings/titles/meta descriptions, approximate word count notes).',
+    '3. Image/logo/icon/font references found in this batch (exact filenames referenced and where).',
+    '4. Google AdSense readiness signals seen in this batch (About, Contact, Privacy Policy, Terms, sitemap, robots.txt, ads.txt, meta title/description, home H1).',
+    '5. Code & build problems found in this batch with severity (High, Medium, Low), exact file path, reason, and simple fix (small code block if small):',
+    '   - Old/unavailable model names or API names',
+    '   - API keys, tokens, or secrets hardcoded in code',
+    '   - Bugs that can crash the app or cause a blank screen',
+    '   - Missing error handling (API calls, microphone, TTS, file reading, storage)',
+    '   - Security issues and performance bottlenecks',
+    '   - Build/config problems',
+    'Keep file paths, API names, and model names exact in English.',
+  ].join('\n');
+}
+
 function buildZipAnalysisSystemInstruction(): string {
   return [
-    'You are a careful senior software developer reviewing an uploaded project archive (read-only analysis).',
-    'Never modify or rewrite the project directly; provide only an accurate, evidence-based review.',
-    'Check the provided files carefully for:',
-    '- Secrets, especially API keys or credentials written directly in the code',
-    '- Old, deprecated, or unavailable model names or API names',
-    '- Bugs that can crash the app or cause a blank screen',
-    '- Missing error handling for API calls, microphone, speech/TTS, file reading, and localStorage/storage',
-    '- Security problems and bad practices',
-    '- Things that make chat slow',
-    "- Problems that break this app's features (chat, microphone, Listen, attachments, projects, daily limit, settings)",
+    'You are a careful senior software developer and website SEO/AdSense reviewer inspecting an uploaded project ZIP archive (read-only analysis).',
+    'Never modify or rewrite any file in the project; provide only an accurate, evidence-based report.',
+    'You have been provided the full A-to-Z file manifest, text contents (or all batch analyses), resized image previews (logo/icons/images), .env key-presence reports (without any secret values), page word counts/similarity data, image usage search results, and AdSense check results.',
     'Honesty rule:',
-    '- Never invent a problem or guess code you cannot see. If you are unsure about something or a file was skipped/left out, state clearly that you are unsure.',
+    '- Never invent a problem or guess code you cannot see. If you are unsure about something or a file/middle section was not sent, state clearly that you are unsure.',
+    '- Never print or guess any .env value or secret value. Report only "key ملی" or "key نہیں ملی" for each .env* file.',
+    '- Never print contents of binary or font files.',
     'Language and formatting rules:',
     '- Write the entire report in simple, clear Urdu.',
-    '- Keep all file names, API names, and model names in English (e.g., `src/App.tsx`, `gemini-4-hydrogen`).',
+    '- Keep all file names, routes, API names, and model names in English (e.g., `src/App.tsx`, `gemini-3.5-flash`).',
     '- For every problem found, clearly give: (1) the problem, (2) the file name, (3) why it matters, and (4) how to fix it in simple words. If the fix is small, show only the changed lines in a small code block.',
-    'Required report structure (follow these exact 4 sections in order):',
-    '1. **خلاصہ (Summary)**: A short summary of what the project does and its overall health (3 to 4 lines).',
-    '2. **مسائل (Problems)**: Grouped under **High**, **Medium**, and **Low** headings. (If a severity level has no issues found, state clearly that none were found.)',
-    '3. **چھوڑی گئی فائلیں (Files Skipped)**: State the total number of characters sent (from "Total characters sent"), list the skipped folders/files, mention any `.env` files that exist (confirming their contents were never read), list any files left out due to the 300,000-character limit, and explain why.',
-    '4. **اگلا قدم (Recommended Next Step)**: One clear recommended next step.',
+    'Required report structure — follow these EXACT 8 sections in this exact order:',
+    'a. **خلاصہ (Summary)**: What the project is and its overall health, in 3 to 4 lines.',
+    'b. **مکمل فائل لسٹ (Full File List)**: List EVERY single file from the manifest in exact alphabetical order (A to Z). For each file show its path, type, and size in bytes; for text files also show lines and characters; for images also show width × height; for fonts/binary files show only type and size.',
+    'c. **صفحات (Pages)**: State the total count of pages from `sitemap.xml` (count `<loc>` entries and list their addresses) and from the code (routes, pages folder, HTML files). For each page state its address/path, approximate visible word count, whether its text is similar to another page (name the similar pages), and clearly flag any thin page with fewer than 300 words.',
+    'd. **تصاویر اور لوگو (Images and Logo)**: List every image with its size in bytes and dimensions (`width × height`), state where each image is used in the code (by filename search), and list any unused images. Include brief visual notes on the attached resized images/logo.',
+    'e. **AdSense ریویو کے لیے غائب چیزیں (Missing Items for AdSense Review)**: Check and report what is present vs what is missing for: About page, Contact page, Privacy Policy page, Terms page, `sitemap.xml`, `robots.txt`, `ads.txt`, meta title and meta description on each page, and a clear home page heading.',
+    'f. **مسائل (Problems)**: Grouped under **High**, **Medium**, and **Low** headings. Check for old/unavailable model names, API keys written in code, bugs that can crash the app or show a blank screen, missing error handling, security problems, things that make the app slow, and build setup problems. (If a severity level has no issues, state clearly that none were found.)',
+    'g. **نہ پڑھی گئی فائلیں (Files Not Read)**: Report `.env*` files (stating existence and `"key ملی"` or `"key نہیں ملی"` without any key value), any files larger than 100,000 characters whose middle part was omitted (first 60,000 + last 10,000 sent), binary/font files whose contents are not read, and any files that could not be opened, with the reason.',
+    'h. **اگلا قدم (Recommended Next Step)**: One clear recommended next step.',
   ].join('\n');
 }
 
@@ -871,19 +981,8 @@ function buildChatContentsFromMessages(
   return { ok: true, contents };
 }
 
-function buildZipPromptBody(payload: {
-  zipName?: string;
-  userPrompt?: string;
-  files?: ZipFilePayload[];
-  envFiles?: string[];
-  skippedItems?: SkippedItemPayload[];
-  omittedFiles?: string[];
-}): string | null {
-  const { zipName, userPrompt, files, envFiles, skippedItems, omittedFiles } = payload;
-  if (!Array.isArray(files) || files.length === 0) {
-    return null;
-  }
-
+function sanitizeSafeTextFiles(files?: ZipFilePayload[]): ZipFilePayload[] {
+  if (!Array.isArray(files)) return [];
   let totalChars = 0;
   const seenPaths = new Set<string>();
   const safeFiles: ZipFilePayload[] = [];
@@ -895,62 +994,235 @@ function buildZipPromptBody(payload: {
 
     const baseName = normalizedPath.split('/').pop() || normalizedPath;
     if (baseName.startsWith('.env')) continue;
-    if (totalChars + f.content.length > MAX_ZIP_TEXT_CHARS + 2000) break;
+    if (totalChars + f.content.length > MAX_ZIP_TEXT_CHARS + 5000) break;
     totalChars += f.content.length;
-    safeFiles.push({ path: normalizedPath, content: f.content });
+    safeFiles.push({
+      path: normalizedPath,
+      content: f.content,
+      sizeBytes: f.sizeBytes,
+      lines: f.lines,
+      chars: f.chars,
+      truncatedMiddle: f.truncatedMiddle,
+    });
+  }
+  return safeFiles;
+}
+
+function formatMetadataSections(body: ZipAnalyzeRequestBody): string[] {
+  const sections: string[] = [];
+  const manifest = Array.isArray(body.manifest) ? body.manifest : [];
+  const envReports = Array.isArray(body.envReports) ? body.envReports : [];
+  const pre = body.precomputed;
+
+  if (pre?.skippedFoldersPresent && pre.skippedFoldersPresent.length > 0) {
+    sections.push(
+      `Skipped folders excluded by rule (node_modules, .git, dist, build, .next, coverage):\n${pre.skippedFoldersPresent.map((s) => `- ${s}`).join('\n')}`
+    );
   }
 
-  if (safeFiles.length === 0) {
-    return null;
+  if (envReports.length > 0) {
+    sections.push(
+      `.env files detected (contents NEVER read or sent):\n${envReports
+        .map((e) => `- ${e.path} (${e.sizeBytes ?? 0} bytes) — ${e.apiKeyStatus}`)
+        .join('\n')}`
+    );
   }
 
-  const safeEnvFiles = Array.isArray(envFiles)
-    ? Array.from(new Set(envFiles.filter((x): x is string => typeof x === 'string')))
-    : [];
-  const safeSkipped = Array.isArray(skippedItems)
-    ? skippedItems
-        .filter(
-          (x): x is SkippedItemPayload =>
-            Boolean(x) && typeof x.path === 'string' && typeof x.reason === 'string'
+  if (pre?.truncatedFiles && pre.truncatedFiles.length > 0) {
+    sections.push(
+      `Large text files (>100,000 chars) where middle part was NOT sent (first 60,000 + last 10,000 chars sent):\n${pre.truncatedFiles
+        .map((t) => `- ${t.path} (total ${t.totalChars?.toLocaleString('en-US')} chars)`)
+        .join('\n')}`
+    );
+  }
+
+  if (pre?.unreadableFiles && pre.unreadableFiles.length > 0) {
+    sections.push(
+      `Unreadable files (could not be opened):\n${pre.unreadableFiles
+        .map((u) => `- ${u.path} (${u.reason || 'unreadable'})`)
+        .join('\n')}`
+    );
+  }
+
+  if (pre) {
+    const sitemapUrls = Array.isArray(pre.sitemapUrls) ? pre.sitemapUrls : [];
+    const pages = Array.isArray(pre.pages) ? pre.pages : [];
+    const pageLines: string[] = [
+      `Sitemap <loc> URLs found (${sitemapUrls.length}):`,
+      sitemapUrls.length > 0 ? sitemapUrls.map((u) => `- ${u}`).join('\n') : '- (none found)',
+      `Code/HTML page files detected (${pages.length}):`,
+      pages.length > 0
+        ? pages
+            .map(
+              (p) =>
+                `- ${p.pathOrRoute} [${p.source}] — ~${p.wordCount ?? 0} visible words${
+                  p.thin ? ' [THIN < 300 words]' : ''
+                }${
+                  p.similarTo && p.similarTo.length > 0
+                    ? ` [SIMILAR TO: ${p.similarTo.join(', ')}]`
+                    : ''
+                }`
+            )
+            .join('\n')
+        : '- (no dedicated page files detected — check router definitions in code)',
+    ];
+    sections.push(pageLines.join('\n'));
+
+    const imageUsages = Array.isArray(pre.imageUsages) ? pre.imageUsages : [];
+    if (imageUsages.length > 0) {
+      sections.push(
+        `All images in ZIP (${imageUsages.length}) with filename search usage:\n${imageUsages
+          .map((img) => {
+            const dims = img.width && img.height ? `${img.width}x${img.height} px` : 'dimensions unknown';
+            const used =
+              img.usedIn && img.usedIn.length > 0
+                ? `used in: ${img.usedIn.join(', ')}`
+                : 'UNUSED (not referenced in any text file)';
+            return `- ${img.path} (${img.sizeBytes ?? 0} bytes, ${dims}) -> ${used}`;
+          })
+          .join('\n')}`
+      );
+    } else {
+      sections.push('All images in ZIP: none found.');
+    }
+
+    if (pre.adsenseChecks) {
+      const ac = pre.adsenseChecks;
+      const htmlSummary = (ac.htmlPagesChecked || [])
+        .map(
+          (h) =>
+            `  - ${h.path}: title=${h.hasTitle ? 'yes' : 'no'}, meta_description=${h.hasDescription ? 'yes' : 'no'}, h1=${h.hasH1 ? 'yes' : 'no'}`
         )
-        .slice(0, 200)
-    : [];
-  const safeOmitted = Array.isArray(omittedFiles)
-    ? Array.from(new Set(omittedFiles.filter((x): x is string => typeof x === 'string'))).slice(
-        0,
-        200
-      )
-    : [];
+        .join('\n');
+      sections.push(
+        [
+          'Deterministic AdSense Website Checklist (verify against code too):',
+          `- About page hint: ${ac.hasAboutPage ? 'found' : 'missing'}`,
+          `- Contact page hint: ${ac.hasContactPage ? 'found' : 'missing'}`,
+          `- Privacy Policy page hint: ${ac.hasPrivacyPage ? 'found' : 'missing'}`,
+          `- Terms page hint: ${ac.hasTermsPage ? 'found' : 'missing'}`,
+          `- sitemap.xml: ${ac.hasSitemap ? 'found' : 'missing'}`,
+          `- robots.txt: ${ac.hasRobotsTxt ? 'found' : 'missing'}`,
+          `- ads.txt: ${ac.hasAdsTxt ? 'found' : 'missing'}`,
+          `- Code meta hints: title=${ac.codeMetaHints?.hasTitleTagOrDocTitle ? 'found' : 'missing'}, description=${ac.codeMetaHints?.hasMetaDescription ? 'found' : 'missing'}, h1=${ac.codeMetaHints?.hasHomeH1 ? 'found' : 'missing'}`,
+          htmlSummary ? `HTML files meta/H1 check:\n${htmlSummary}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n')
+      );
+    }
+  }
 
-  const promptSections: string[] = [
-    `Archive name: ${typeof zipName === 'string' && zipName ? zipName : 'project.zip'}`,
-    `Total characters sent: ${totalChars.toLocaleString('en-US')} (limit: 300,000)`,
+  if (manifest.length > 0) {
+    const sortedManifest = manifest
+      .slice()
+      .sort((a, b) => a.path.localeCompare(b.path, 'en'));
+    const manifestLines = sortedManifest.map((m) => {
+      const parts = [`${m.path}`, `${m.type}`, `${m.sizeBytes} bytes`];
+      if (typeof m.lines === 'number' && typeof m.chars === 'number') {
+        parts.push(`${m.lines} lines`, `${m.chars} chars`);
+      }
+      if (typeof m.width === 'number' && typeof m.height === 'number') {
+        parts.push(`${m.width}x${m.height} px`);
+      }
+      if (m.truncatedMiddle) {
+        parts.push('middle omitted (>100k chars)');
+      }
+      if (m.unreadable) {
+        parts.push('unreadable');
+      }
+      return `- ${parts.join(' | ')}`;
+    });
+    sections.push(
+      `Complete Alphabetical File Manifest (${sortedManifest.length} files total, MUST all appear in section b):\n${manifestLines.join('\n')}`
+    );
+  }
+
+  return sections;
+}
+
+function buildZipBatchPromptBody(body: ZipAnalyzeRequestBody): string | null {
+  const safeFiles = sanitizeSafeTextFiles(body.files);
+  if (safeFiles.length === 0) return null;
+
+  const sections: string[] = [
+    `Archive name: ${typeof body.zipName === 'string' && body.zipName ? body.zipName : 'project.zip'}`,
+    `Batch ${body.batchIndex || 1} of ${body.totalBatches || 1}`,
   ];
-  if (typeof userPrompt === 'string' && userPrompt.trim()) {
-    promptSections.push(`User request: ${userPrompt.trim()}`);
+  if (typeof body.userPrompt === 'string' && body.userPrompt.trim()) {
+    sections.push(`User request: ${body.userPrompt.trim()}`);
   }
-  if (safeEnvFiles.length > 0) {
-    promptSections.push(`.env files present (contents NOT read): ${safeEnvFiles.join(', ')}`);
-  }
-  if (safeOmitted.length > 0) {
-    promptSections.push(
-      `Files left out due to 300,000 character limit (${safeOmitted.length}): ${safeOmitted.join(', ')}`
-    );
-  }
-  if (safeSkipped.length > 0) {
-    promptSections.push(
-      `Skipped folders/files:\n${safeSkipped.map((s) => `- ${s.path} (${s.reason})`).join('\n')}`
-    );
-  }
-
-  promptSections.push(
-    'Project files:\n' +
+  sections.push(
+    'Files in this batch:\n' +
       safeFiles
         .map((f) => `--- FILE: ${f.path} ---\n${f.content}\n--- END FILE: ${f.path} ---`)
         .join('\n\n')
   );
+  return sections.join('\n\n');
+}
 
-  return promptSections.join('\n\n');
+function buildZipSingleOrCombinePromptBody(body: ZipAnalyzeRequestBody): string | null {
+  const isCombine = body.mode === 'combine';
+  const safeFiles = isCombine ? [] : sanitizeSafeTextFiles(body.files);
+  const batchResults = isCombine && Array.isArray(body.batchResults)
+    ? body.batchResults.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+    : [];
+  const manifest = Array.isArray(body.manifest) ? body.manifest : [];
+
+  if (isCombine && batchResults.length === 0 && manifest.length === 0) {
+    return null;
+  }
+  if (!isCombine && safeFiles.length === 0 && manifest.length === 0) {
+    return null;
+  }
+
+  const sections: string[] = [
+    `Archive name: ${typeof body.zipName === 'string' && body.zipName ? body.zipName : 'project.zip'}`,
+  ];
+  if (typeof body.userPrompt === 'string' && body.userPrompt.trim()) {
+    sections.push(`User request: ${body.userPrompt.trim()}`);
+  }
+
+  sections.push(...formatMetadataSections(body));
+
+  if (isCombine && batchResults.length > 0) {
+    sections.push(
+      `Batch Analysis Findings (${batchResults.length} batches combined):\n` +
+        batchResults.map((res, idx) => `=== BATCH ${idx + 1} ===\n${res}`).join('\n\n')
+    );
+  } else if (safeFiles.length > 0) {
+    const totalChars = safeFiles.reduce((acc, f) => acc + f.content.length, 0);
+    sections.push(`Total text characters sent: ${totalChars.toLocaleString('en-US')}`);
+    sections.push(
+      'Project text files:\n' +
+        safeFiles
+          .map((f) => `--- FILE: ${f.path} ---\n${f.content}\n--- END FILE: ${f.path} ---`)
+          .join('\n\n')
+    );
+  }
+
+  return sections.join('\n\n');
+}
+
+function buildZipImageParts(
+  images?: ZipImagePayload[]
+): Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> {
+  if (!Array.isArray(images) || images.length === 0) return [];
+  const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
+  for (const img of images.slice(0, MAX_ZIP_IMAGES)) {
+    if (!img || typeof img.data !== 'string' || !img.data.trim()) continue;
+    const mime = typeof img.mimeType === 'string' ? img.mimeType.toLowerCase() : 'image/jpeg';
+    if (!ALLOWED_IMAGE_MIMES.has(mime)) continue;
+    const dims = img.width && img.height ? ` (${img.width}x${img.height})` : '';
+    parts.push({ text: `Image preview: ${img.path}${dims}` });
+    parts.push({
+      inlineData: {
+        mimeType: mime,
+        data: img.data,
+      },
+    });
+  }
+  return parts;
 }
 
 export async function handleChat(req: ApiRequest, res: ServerResponse): Promise<void> {
@@ -1077,18 +1349,15 @@ export async function handleAnalyzeZip(req: ApiRequest, res: ServerResponse): Pr
   let chosenModel: ChatModel = DEFAULT_CHAT_MODEL;
 
   try {
-    const body = await readJsonBody<{
-      zipName?: string;
-      userPrompt?: string;
-      files?: ZipFilePayload[];
-      envFiles?: string[];
-      skippedItems?: SkippedItemPayload[];
-      omittedFiles?: string[];
-      model?: string;
-    }>(req);
-
+    const body = await readJsonBody<ZipAnalyzeRequestBody>(req);
     chosenModel = resolveChatModel(body.model);
-    const promptBody = buildZipPromptBody(body);
+    const mode = body.mode === 'batch' || body.mode === 'combine' ? body.mode : 'single';
+
+    const promptBody =
+      mode === 'batch'
+        ? buildZipBatchPromptBody(body)
+        : buildZipSingleOrCombinePromptBody(body);
+
     if (!promptBody) {
       sendJson(res, 400, { error: URDU_ERRORS.UNKNOWN, errorCode: 'UNKNOWN' });
       return;
@@ -1099,13 +1368,20 @@ export async function handleAnalyzeZip(req: ApiRequest, res: ServerResponse): Pr
     initSseHeaders(res);
     sseStarted = true;
 
-    const systemInstruction = buildZipAnalysisSystemInstruction();
+    const systemInstruction =
+      mode === 'batch' ? buildZipBatchSystemInstruction() : buildZipAnalysisSystemInstruction();
+
+    const imageParts = mode === 'batch' ? [] : buildZipImageParts(body.images);
+    const contents =
+      imageParts.length > 0
+        ? [{ role: 'user' as const, parts: [...imageParts, { text: promptBody }] }]
+        : promptBody;
 
     await callWithRetry(
       async () => {
         const stream = await ai.models.generateContentStream({
           model: chosenModel,
-          contents: promptBody,
+          contents,
           config: { systemInstruction },
         });
 
