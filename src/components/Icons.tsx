@@ -16,7 +16,9 @@ export type IconName =
   | 'thumbs-up'
   | 'thumbs-down'
   | 'refresh'
+  | 'camera'
   | 'gallery'
+  | 'paperclip'
   | 'file';
 
 export const Icon: React.FC<{ name: IconName; filled?: boolean }> = ({ name, filled = false }) => {
@@ -110,12 +112,21 @@ export const Icon: React.FC<{ name: IconName; filled?: boolean }> = ({ name, fil
           <path d="M3 21v-5h5" />
         </>
       )}
+      {name === 'camera' && (
+        <>
+          <path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3Z" />
+          <circle cx="12" cy="13" r="3" />
+        </>
+      )}
       {name === 'gallery' && (
         <>
           <rect x="3" y="4" width="18" height="16" rx="2.5" />
           <circle cx="8.5" cy="9.5" r="1.5" />
           <path d="m21 15-4.5-4.5a1.5 1.5 0 0 0-2.1 0L6 19" />
         </>
+      )}
+      {name === 'paperclip' && (
+        <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" />
       )}
       {name === 'file' && (
         <>

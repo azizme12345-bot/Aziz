@@ -403,6 +403,7 @@ export default function App() {
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const cameraInputRef = useRef<HTMLInputElement | null>(null);
   const galleryInputRef = useRef<HTMLInputElement | null>(null);
   const filesInputRef = useRef<HTMLInputElement | null>(null);
   const attMenuRef = useRef<HTMLDivElement | null>(null);
@@ -2305,6 +2306,79 @@ export default function App() {
     }
   };
 
+  const handleCameraAttach = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    const current = pendingAttachmentsRef.current;
+    if (current.some((a) => a.isZip || a.kind === 'zip')) {
+      toast('ZIP فائل اکیلی بھیجی جا سکتی ہے۔ پہلے موجودہ فائل ہٹائیں۔');
+      return;
+    }
+    if (current.some((a) => a.kind === 'document')) {
+      toast('PDF یا ٹیکسٹ فائل ایک وقت میں ایک ہی بھیجی جا سکتی ہے۔');
+      return;
+    }
+    if (current.some((a) => a.kind === 'video' || (!a.kind && a.mimeType.startsWith('video/')))) {
+      toast('ایک پیغام میں یا تصویریں یا ویڈیوز بھیجیں۔');
+      return;
+    }
+
+    const imageCount = current.filter(
+      (a) => a.kind === 'image' || (!a.kind && a.mimeType.startsWith('image/'))
+    ).length;
+    if (imageCount >= MAX_IMAGES_PER_MSG) {
+      toast('زیادہ سے زیادہ 20 تصاویر منسلک کی جا سکتی ہیں۔');
+      return;
+    }
+    if (file.size > MAX_IMAGE_BYTES) {
+      toast('تصویر کا سائز 15 MB سے زیادہ نہیں ہونا چاہیے۔');
+      return;
+    }
+
+    const classified = classifySelectedFile(file);
+    const fileType = (file.type || '').toLowerCase();
+    if (classified.kind !== 'image' && !fileType.startsWith('image/')) {
+      toast('تصویر پڑھی نہیں جا سکی۔');
+      return;
+    }
+
+    setIsPreparingFiles(true);
+    try {
+      const resized = await resizeImageToJpegBase64(file);
+      const imgAtt: Attachment = {
+        id: uid(),
+        kind: 'image',
+        name: file.name || 'camera-photo.jpg',
+        mimeType: 'image/jpeg',
+        data: resized.data,
+        size: resized.size,
+      };
+      setPendingAttachments((prev) => {
+        const prevImages = prev.filter((a) => a.kind === 'image').length;
+        if (prevImages >= MAX_IMAGES_PER_MSG) return prev;
+        if (
+          prev.some(
+            (a) =>
+              a.isZip ||
+              a.kind === 'zip' ||
+              a.kind === 'document' ||
+              a.kind === 'video' ||
+              (!a.kind && a.mimeType.startsWith('video/'))
+          )
+        ) {
+          return prev;
+        }
+        return [...prev, imgAtt];
+      });
+    } catch {
+      toast('تصویر پڑھی نہیں جا سکی۔');
+    } finally {
+      setIsPreparingFiles(false);
+    }
+  };
+
   const handleNewChat = () => {
     stopActiveStreams();
     stopAudio();
@@ -2878,6 +2952,14 @@ export default function App() {
             <div className="box">
               <div className="att-wrap" ref={attMenuRef}>
                 <input
+                  ref={cameraInputRef}
+                  type="file"
+                  accept="image/*"
+                  capture="environment"
+                  style={{ display: 'none' }}
+                  onChange={handleCameraAttach}
+                />
+                <input
                   ref={galleryInputRef}
                   type="file"
                   accept="image/*,video/*"
@@ -2900,11 +2982,27 @@ export default function App() {
                       role="menuitem"
                       onClick={() => {
                         setAttMenuOpen(false);
+                        cameraInputRef.current?.click();
+                      }}
+                    >
+                      <span className="att-menu-icon">
+                        <Icon name="camera" />
+                      </span>
+                      <span dir="rtl">کیمرہ</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="att-menu-item"
+                      role="menuitem"
+                      onClick={() => {
+                        setAttMenuOpen(false);
                         galleryInputRef.current?.click();
                       }}
                     >
-                      <Icon name="gallery" />
-                      <span dir="rtl">گیلری</span>
+                      <span className="att-menu-icon">
+                        <Icon name="gallery" />
+                      </span>
+                      <span dir="rtl">تصاویر</span>
                     </button>
                     <button
                       type="button"
@@ -2915,7 +3013,9 @@ export default function App() {
                         filesInputRef.current?.click();
                       }}
                     >
-                      <Icon name="file" />
+                      <span className="att-menu-icon">
+                        <Icon name="paperclip" />
+                      </span>
                       <span dir="rtl">فائلیں</span>
                     </button>
                   </div>
