@@ -8,6 +8,8 @@ export interface Attachment {
   data: string;
   size: number;
   isZip?: boolean;
+  isHtml?: boolean;
+  textContent?: string;
   file?: File;
   previewUrl?: string;
   fileUri?: string;

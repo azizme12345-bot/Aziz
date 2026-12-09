@@ -9,6 +9,8 @@ import {
   IMAGE_JPEG_QUALITY,
   LANGS,
   MAX_FILE_BYTES,
+  MAX_HTML_ANALYZE_CHARS,
+  MAX_HTML_BYTES,
   MAX_IMAGES_PER_MSG,
   MAX_IMAGE_BYTES,
   MAX_IMAGE_SIDE,
@@ -128,6 +130,9 @@ function resolveClientErrorMessage(
   data?: ApiErrorPayload | null,
   err?: unknown
 ): string {
+  if (data?.errorCode === 'UNREADABLE_FILE') {
+    return 'یہ فائل نہیں پڑھی جا سکی۔';
+  }
   const fromType = mapErrorTypeToUrdu(data?.errorType) || mapErrorTypeToUrdu(data?.errorCode);
   if (fromType) return fromType;
 
@@ -188,7 +193,7 @@ type ClassifiedFile =
   | { kind: 'zip'; mimeType: string }
   | { kind: 'image'; mimeType: string }
   | { kind: 'video'; mimeType: string }
-  | { kind: 'document'; mimeType: string }
+  | { kind: 'document'; mimeType: string; isHtml?: boolean }
   | { kind: 'unsupported'; reason: string };
 
 function classifySelectedFile(file: File): ClassifiedFile {
@@ -215,6 +220,10 @@ function classifySelectedFile(file: File): ClassifiedFile {
 
   if (type === 'application/pdf' || ext === 'pdf') {
     return { kind: 'document', mimeType: 'application/pdf' };
+  }
+
+  if (ext === 'html' || ext === 'htm' || type === 'text/html') {
+    return { kind: 'document', mimeType: 'text/html', isHtml: true };
   }
 
   if (
@@ -301,6 +310,34 @@ function readFileAsBase64(file: File): Promise<string> {
     reader.onerror = () => reject(new Error('Failed to read file'));
     reader.readAsDataURL(file);
   });
+}
+
+function readFileAsText(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result !== 'string') {
+        reject(new Error('Failed to read file as text'));
+        return;
+      }
+      resolve(reader.result);
+    };
+    reader.onerror = () => reject(new Error('Failed to read file'));
+    reader.readAsText(file, 'utf-8');
+  });
+}
+
+function decodeBase64Utf8(b64: string): string | null {
+  try {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+  } catch {
+    return null;
+  }
 }
 
 function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
@@ -469,6 +506,7 @@ export default function App() {
   const [isPreparingFiles, setIsPreparingFiles] = useState(false);
   const [attMenuOpen, setAttMenuOpen] = useState(false);
   const [previewAtt, setPreviewAtt] = useState<Attachment | null>(null);
+  const [viewingHtmlAtt, setViewingHtmlAtt] = useState<Attachment | null>(null);
   const [isBusy, setIsBusy] = useState(false);
   const [messagesLeft, setMessagesLeft] = useState<number>(() => getMessagesLeft());
 
@@ -703,6 +741,17 @@ export default function App() {
     document.addEventListener('keydown', handleKey);
     return () => document.removeEventListener('keydown', handleKey);
   }, [previewAtt]);
+
+  useEffect(() => {
+    if (!viewingHtmlAtt) return;
+    const handleKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setViewingHtmlAtt(null);
+      }
+    };
+    document.addEventListener('keydown', handleKey);
+    return () => document.removeEventListener('keydown', handleKey);
+  }, [viewingHtmlAtt]);
 
   const navigate = useCallback(
     (nextView: ViewType, nextArg: string | null = null) => {
@@ -1827,6 +1876,113 @@ export default function App() {
     });
   };
 
+  const handleAnalyzeHtml = async (att: Attachment) => {
+    if (isCurrentChatBusy || isPreparingFiles) return;
+
+    if (DAILY_LIMIT_ENABLED && getMessagesLeft() <= 0) {
+      setMessagesLeft(0);
+      return;
+    }
+
+    const rawHtml =
+      typeof att.textContent === 'string'
+        ? att.textContent
+        : att.data
+          ? decodeBase64Utf8(att.data)
+          : null;
+
+    if (rawHtml === null || !rawHtml.trim() || rawHtml.includes('\u0000')) {
+      toast('یہ فائل نہیں پڑھی جا سکی۔');
+      return;
+    }
+
+    const originalChars = rawHtml.length;
+    const truncated = originalChars > MAX_HTML_ANALYZE_CHARS;
+    const htmlToSend = truncated ? rawHtml.slice(0, MAX_HTML_ANALYZE_CHARS) : rawHtml;
+
+    const targetView: 'home' | 'project' = view === 'project' && activeProject ? 'project' : 'home';
+    let targetId = targetView === 'project' && activeProject ? activeProject.id : activeHomeId;
+    let chatTitle =
+      targetView === 'project'
+        ? activeProject?.name || 'Projects'
+        : activeHomeChat?.title || att.name.slice(0, 40) || 'New chat';
+
+    if (targetView !== 'project' && view !== 'home') {
+      navigate('home');
+    }
+
+    if (targetView === 'home' && !targetId) {
+      const newChatId = uid();
+      targetId = newChatId;
+      chatTitle = att.name.slice(0, 40) || 'New chat';
+      setActiveHomeId(newChatId);
+      setHomeChats((prev) => [{ id: newChatId, title: chatTitle, msgs: [], time: Date.now() }, ...prev]);
+    }
+
+    if (!targetId) return;
+
+    const userMsgAttachment: Attachment = {
+      id: att.id || uid(),
+      kind: 'document',
+      name: att.name,
+      mimeType: att.mimeType || 'text/html',
+      data: att.data,
+      size: att.size,
+      isHtml: true,
+    };
+
+    const userMsg: ChatMessage = {
+      id: uid(),
+      role: 'user',
+      text: `HTML تجزیہ: ${att.name}`,
+      attachments: [userMsgAttachment],
+    };
+    const botId = uid();
+    const botPlaceholder: ChatMessage = {
+      id: botId,
+      role: 'bot',
+      text: '',
+      done: false,
+      statusNote: 'HTML فائل کا تجزیہ ہو رہا ہے...',
+    };
+
+    updateActiveMessages(
+      targetView,
+      targetId,
+      (msgs) => [...msgs, userMsg, botPlaceholder],
+      false,
+      chatTitle
+    );
+
+    setPendingAttachments((prev) =>
+      prev.filter((item) => (att.id ? item.id !== att.id : item !== att))
+    );
+    setAttMenuOpen(false);
+    setPreviewAtt(null);
+    setViewingHtmlAtt(null);
+    setIsBusy(true);
+    window.requestAnimationFrame(scrollDown);
+
+    const controller = new AbortController();
+    activeAbortRef.current = controller;
+
+    await streamSseRequest({
+      url: '/api/analyze-html',
+      body: JSON.stringify({
+        fileName: att.name,
+        htmlText: htmlToSend,
+        originalChars,
+        truncated,
+        model: chatModel,
+      }),
+      targetView,
+      targetId,
+      botId,
+      chatTitle,
+      controller,
+    });
+  };
+
   const handleRegenerate = async (targetBot: ChatMessage) => {
     if (isCurrentChatBusy || isPreparingFiles) return;
     if (DAILY_LIMIT_ENABLED && getMessagesLeft() <= 0) {
@@ -2496,6 +2652,39 @@ export default function App() {
       toast('PDF یا ٹیکسٹ فائل ایک وقت میں ایک ہی بھیجی جا سکتی ہے۔');
       return;
     }
+
+    if (classified.isHtml) {
+      if (file.size > MAX_HTML_BYTES) {
+        toast('HTML فائل کا سائز 2 MB سے زیادہ نہیں ہونا چاہیے۔');
+        return;
+      }
+
+      setIsPreparingFiles(true);
+      try {
+        const [htmlText, base64] = await Promise.all([readFileAsText(file), readFileAsBase64(file)]);
+        if (!htmlText.trim() || htmlText.includes('\u0000')) {
+          toast('یہ فائل نہیں پڑھی جا سکی۔');
+          return;
+        }
+        const htmlAtt: Attachment = {
+          id: uid(),
+          kind: 'document',
+          name: file.name,
+          mimeType: 'text/html',
+          data: base64,
+          size: file.size,
+          isHtml: true,
+          textContent: htmlText,
+        };
+        setPendingAttachments((prev) => (prev.length === 0 ? [htmlAtt] : prev));
+      } catch {
+        toast('یہ فائل نہیں پڑھی جا سکی۔');
+      } finally {
+        setIsPreparingFiles(false);
+      }
+      return;
+    }
+
     if (file.size > MAX_FILE_BYTES) {
       toast('فائل کا سائز 12 MB سے زیادہ نہیں ہونا چاہیے۔');
       return;
@@ -2514,7 +2703,7 @@ export default function App() {
       };
       setPendingAttachments((prev) => (prev.length === 0 ? [docAtt] : prev));
     } catch {
-      toast('فائل پڑھی نہیں جا سکی۔');
+      toast('یہ فائل نہیں پڑھی جا سکی۔');
     } finally {
       setIsPreparingFiles(false);
     }
@@ -2596,6 +2785,7 @@ export default function App() {
   const handleNewChat = () => {
     stopActiveStreams();
     stopAudio();
+    setViewingHtmlAtt(null);
     setActiveHomeId(null);
     navigate('home');
   };
@@ -2624,6 +2814,7 @@ export default function App() {
   const handleClearAllChats = () => {
     stopActiveStreams();
     stopAudio();
+    setViewingHtmlAtt(null);
     setHomeChats([]);
     setActiveHomeId(null);
     clearSavedChats();
@@ -3159,6 +3350,52 @@ export default function App() {
                         )}
                         <span className="att-chip-name">{att.name}</span>
                       </button>
+                      {(att.isHtml ||
+                        att.mimeType === 'text/html' ||
+                        att.name.toLowerCase().endsWith('.html') ||
+                        att.name.toLowerCase().endsWith('.htm')) && (
+                        <div className="att-chip-actions">
+                          <button
+                            type="button"
+                            className="att-chip-act"
+                            dir="rtl"
+                            disabled={isPreparingFiles}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              const htmlText =
+                                typeof att.textContent === 'string'
+                                  ? att.textContent
+                                  : att.data
+                                    ? decodeBase64Utf8(att.data)
+                                    : null;
+                              if (htmlText === null || htmlText.includes('\u0000')) {
+                                toast('یہ فائل نہیں پڑھی جا سکی۔');
+                                return;
+                              }
+                              setPreviewAtt(null);
+                              setViewingHtmlAtt({ ...att, textContent: htmlText });
+                            }}
+                          >
+                            دیکھیں
+                          </button>
+                          <button
+                            type="button"
+                            className="att-chip-act"
+                            dir="rtl"
+                            disabled={
+                              isCurrentChatBusy ||
+                              isPreparingFiles ||
+                              (DAILY_LIMIT_ENABLED && messagesLeft <= 0)
+                            }
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleAnalyzeHtml(att);
+                            }}
+                          >
+                            تجزیہ
+                          </button>
+                        </div>
+                      )}
                       <button
                         type="button"
                         className="att-chip-rm"
@@ -3167,6 +3404,9 @@ export default function App() {
                           e.stopPropagation();
                           revokePreviewUrl(att.previewUrl);
                           setPreviewAtt((cur) =>
+                            cur && (att.id ? cur.id === att.id : cur === att) ? null : cur
+                          );
+                          setViewingHtmlAtt((cur) =>
                             cur && (att.id ? cur.id === att.id : cur === att) ? null : cur
                           );
                           setPendingAttachments((prev) =>
@@ -3204,7 +3444,7 @@ export default function App() {
                 <input
                   ref={filesInputRef}
                   type="file"
-                  accept=".pdf,.txt,.zip,application/pdf,text/plain,application/zip"
+                  accept=".pdf,.txt,.zip,.html,.htm,text/html,application/pdf,text/plain,application/zip"
                   style={{ display: 'none' }}
                   onChange={handleFilesAttach}
                 />
@@ -3422,6 +3662,35 @@ export default function App() {
             </div>
           );
         })()}
+
+      {viewingHtmlAtt && (
+        <div
+          className="html-viewer"
+          role="dialog"
+          aria-modal="true"
+          aria-label={viewingHtmlAtt.name}
+        >
+          <div className="html-viewer-head" dir="ltr">
+            <span className="html-viewer-title" title={viewingHtmlAtt.name}>
+              {viewingHtmlAtt.name}
+            </span>
+            <button
+              type="button"
+              className="preview-close"
+              aria-label="Close HTML preview"
+              onClick={() => setViewingHtmlAtt(null)}
+            >
+              <Icon name="x" />
+            </button>
+          </div>
+          <iframe
+            className="html-viewer-frame"
+            title={viewingHtmlAtt.name}
+            srcDoc={viewingHtmlAtt.textContent || ''}
+            sandbox="allow-scripts allow-forms"
+          />
+        </div>
+      )}
 
       <div className={`toast${toastVisible ? ' show' : ''}`} id="toast">
         {toastMsg}

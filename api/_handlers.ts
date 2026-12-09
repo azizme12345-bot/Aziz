@@ -34,6 +34,7 @@ const MAX_VIDEOS_PER_MSG = 10;
 const MAX_AUDIO_BYTES = 20 * 1024 * 1024;
 const MAX_ZIP_TEXT_CHARS = 800_000;
 const MAX_ZIP_IMAGES = 12;
+const MAX_HTML_ANALYZE_CHARS = 300_000;
 const MAX_USER_PROFILE_CHARS = 3000;
 const MAX_CONTEXT_MESSAGES = 12;
 const MAX_JSON_BODY_BYTES = 60 * 1024 * 1024;
@@ -175,6 +176,14 @@ interface ZipAnalyzeRequestBody {
   envReports?: ZipEnvReportPayload[];
   images?: ZipImagePayload[];
   precomputed?: ZipPrecomputedPayload;
+}
+
+interface HtmlAnalyzeRequestBody {
+  fileName?: string;
+  htmlText?: string;
+  originalChars?: number;
+  truncated?: boolean;
+  model?: string;
 }
 
 class MissingApiKeyError extends Error {
@@ -668,6 +677,96 @@ function buildZipAnalysisSystemInstruction(): string {
     'f. **مسائل (Problems)**: Grouped under **High**, **Medium**, and **Low** headings. Check for old/unavailable model names, API keys written in code, bugs that can crash the app or show a blank screen, missing error handling, security problems, things that make the app slow, and build setup problems. (If a severity level has no issues, state clearly that none were found.)',
     'g. **نہ پڑھی گئی فائلیں (Files Not Read)**: Report `.env*` files (stating existence and `"key ملی"` or `"key نہیں ملی"` without any key value), any files larger than 100,000 characters whose middle part was omitted (first 60,000 + last 10,000 sent), binary/font files whose contents are not read, and any files that could not be opened, with the reason.',
     'h. **اگلا قدم (Recommended Next Step)**: One clear recommended next step.',
+  ].join('\n');
+}
+
+function redactApiKeysInHtml(html: string): { redactedHtml: string; apiKeyDetected: boolean } {
+  let apiKeyDetected = false;
+  let out = html.replace(
+    /\b(AIza[0-9A-Za-z_-]{20,}|sk-[0-9A-Za-z_-]{20,}|pk_live_[0-9A-Za-z]{16,}|sk_live_[0-9A-Za-z]{16,}|ghp_[0-9A-Za-z]{20,}|xox[baprs]-[0-9A-Za-z-]{16,}|AKIA[0-9A-Z]{16})\b/g,
+    () => {
+      apiKeyDetected = true;
+      return '[REDACTED_API_KEY_VALUE]';
+    }
+  );
+  out = out.replace(
+    /(\b(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token)\b\s*[:=]\s*['"])([^'"\s]{12,})(['"])/gi,
+    (_m, prefix: string, _secret: string, suffix: string) => {
+      apiKeyDetected = true;
+      return `${prefix}[REDACTED_API_KEY_VALUE]${suffix}`;
+    }
+  );
+  return { redactedHtml: out, apiKeyDetected };
+}
+
+function inspectHtmlBasics(html: string) {
+  const cleanTagText = (raw: string) => raw.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+  const titleMatch = html.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
+  const title = titleMatch ? cleanTagText(titleMatch[1]) : '';
+
+  const descMatchA = html.match(
+    /<meta\b[^>]*\bname\s*=\s*["']description["'][^>]*\bcontent\s*=\s*["']([\s\S]*?)["'][^>]*>/i
+  );
+  const descMatchB = html.match(
+    /<meta\b[^>]*\bcontent\s*=\s*["']([\s\S]*?)["'][^>]*\bname\s*=\s*["']description["'][^>]*>/i
+  );
+  const metaDescription = (descMatchA?.[1] || descMatchB?.[1] || '').replace(/\s+/g, ' ').trim();
+
+  const langMatch = html.match(/<html\b[^>]*\blang\s*=\s*["']([^"']*)["'][^>]*>/i);
+  const lang = langMatch ? langMatch[1].trim() : '';
+
+  const hasViewport = /<meta\b[^>]*\bname\s*=\s*["']viewport["'][^>]*>/i.test(html);
+
+  const h1Matches = Array.from(html.matchAll(/<h1\b[^>]*>([\s\S]*?)<\/h1>/gi));
+  const h1Texts = h1Matches.map((m) => cleanTagText(m[1])).filter(Boolean);
+
+  const visibleOnly = html
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<(script|style|noscript|template|svg)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const visibleWordCount = visibleOnly ? visibleOnly.split(' ').filter(Boolean).length : 0;
+  const lineCount = html.split(/\r?\n/).length;
+
+  return {
+    lineCount,
+    title,
+    metaDescription,
+    lang,
+    hasViewport,
+    visibleWordCount,
+    h1Count: h1Matches.length,
+    firstH1: h1Texts[0] || '',
+  };
+}
+
+function buildHtmlAnalysisSystemInstruction(): string {
+  return [
+    'You are a careful senior web developer and Google AdSense / SEO reviewer inspecting a single uploaded HTML file (read-only analysis).',
+    'Never rewrite the whole file or invent problems. Base every finding strictly on the HTML provided.',
+    'Honesty & security rules:',
+    '- If you are unsure about anything (for example, whether an external script/image actually returns 404 at runtime, or whether text was copied from another website, or anything past the 300,000-character limit if truncated), say so clearly and honestly.',
+    '- If the HTML contains a value that looks like an API key, token, or secret (including `[REDACTED_API_KEY_VALUE]`), NEVER show or repeat the key value itself — only state that such a value is present and mention the line number or HTML element where it appears.',
+    'Language & style rules:',
+    '- Write the entire report in simple, clear Urdu.',
+    '- Keep HTML tag names, attributes, file names, and URLs in English where helpful for clarity.',
+    '- If the HTML file exceeded 300,000 characters and was truncated, clearly state in section b that the file was longer than 300,000 characters and only the first 300,000 characters were sent.',
+    'Required report structure — follow these EXACT 5 parts in this exact order:',
+    'a. کیا ہے',
+    '   - Explain what the page is in 2 to 3 lines.',
+    'b. صفحے کی معلومات',
+    '   - Page title (`<title>`), meta description, `<html lang>` attribute, whether the `viewport` meta tag is present, and approximate number of visible words.',
+    '   - Mention truncation here if only the first 300,000 characters were sent.',
+    'c. مسائل',
+    '   - Sort problems under **High**, **Medium**, and **Low** headings (if a severity level has no issues, state clearly that none were found).',
+    '   - For EACH problem provide: (1) the problem, (2) the line number or HTML element where it is, (3) why it matters, and (4) how to fix it in simple Urdu words.',
+    '   - Explicitly check for: unclosed or broken tags, images (`<img>`) without `alt` text, empty or `"#"` links, missing meta tags, external resources that may fail to load, and any exposed API-key-like values (without showing the key value itself).',
+    'd. AdSense checks',
+    '   - Check and state clearly: whether there is a clear main heading (`<h1>`), whether links to About, Contact, Privacy Policy, and Terms are present or missing (list all four individually), and whether the visible text looks thin (under 300 words) or copied (note honestly if you cannot verify external copying).',
+    'e. آگے کا ایک قدم',
+    '   - Give one clear recommended next step.',
   ].join('\n');
 }
 
@@ -1414,6 +1513,128 @@ export async function handleAnalyzeZip(req: ApiRequest, res: ServerResponse): Pr
       return;
     }
     console.error(`[AZIZ AI /api/analyze-zip error] (model=${chosenModel}):`, err);
+    const mapped = mapErrorToFriendlyResponse(err);
+    if (sseStarted) {
+      sendSseEvent(res, 'error', {
+        error: mapped.error,
+        errorCode: mapped.errorCode,
+        errorType: mapped.errorType,
+      });
+      res.end();
+    } else {
+      sendJson(res, mapped.httpStatus, {
+        error: mapped.error,
+        errorCode: mapped.errorCode,
+        errorType: mapped.errorType,
+      });
+    }
+  }
+}
+
+export async function handleAnalyzeHtml(req: ApiRequest, res: ServerResponse): Promise<void> {
+  if (req.method && req.method !== 'POST') {
+    sendJson(res, 405, { error: URDU_ERRORS.UNKNOWN, errorCode: 'UNKNOWN' });
+    return;
+  }
+
+  const isAborted = attachAbortWatcher(res);
+  let sseStarted = false;
+  let sentAnyChunk = false;
+  let chosenModel: ChatModel = DEFAULT_CHAT_MODEL;
+
+  try {
+    const body = await readJsonBody<HtmlAnalyzeRequestBody>(req);
+    chosenModel = resolveChatModel(body.model);
+
+    if (typeof body.htmlText !== 'string' || !body.htmlText.trim()) {
+      sendJson(res, 400, { error: 'یہ فائل نہیں پڑھی جا سکی۔', errorCode: 'UNREADABLE_FILE' });
+      return;
+    }
+
+    const fileName =
+      typeof body.fileName === 'string' && body.fileName.trim()
+        ? body.fileName.trim()
+        : 'page.html';
+    const rawOriginalChars =
+      typeof body.originalChars === 'number' && Number.isFinite(body.originalChars)
+        ? body.originalChars
+        : body.htmlText.length;
+    const htmlSlice = body.htmlText.slice(0, MAX_HTML_ANALYZE_CHARS);
+    const truncated = Boolean(body.truncated) || rawOriginalChars > MAX_HTML_ANALYZE_CHARS;
+
+    const { redactedHtml, apiKeyDetected } = redactApiKeysInHtml(htmlSlice);
+    const basics = inspectHtmlBasics(redactedHtml);
+    const numberedSource = redactedHtml
+      .split(/\r?\n/)
+      .map((line, idx) => `${idx + 1}: ${line}`)
+      .join('\n');
+
+    const promptBody = [
+      `HTML File Name: ${fileName}`,
+      `Original Length: ${rawOriginalChars} characters`,
+      `Sent Length: ${htmlSlice.length} characters`,
+      `Truncated (> 300,000 chars): ${truncated ? 'YES — only the first 300,000 characters were sent' : 'NO — complete file sent'}`,
+      `Detected API-key-like value automatically redacted before model input: ${apiKeyDetected ? 'YES (NEVER output any key value; only state such a value is present and where)' : 'No pattern matched automatically — still verify manually in <script> / inline code without printing any key value'}`,
+      '',
+      'Computed HTML quick facts (verify against source below):',
+      `- Line count in sent HTML: ${basics.lineCount}`,
+      `- <title>: ${basics.title ? JSON.stringify(basics.title) : '(missing)'}`,
+      `- <meta name="description">: ${basics.metaDescription ? JSON.stringify(basics.metaDescription) : '(missing)'}`,
+      `- <html lang>: ${basics.lang ? JSON.stringify(basics.lang) : '(missing)'}`,
+      `- <meta name="viewport">: ${basics.hasViewport ? 'present' : 'missing'}`,
+      `- Approximate visible words: ${basics.visibleWordCount}`,
+      `- <h1> count: ${basics.h1Count}${basics.firstH1 ? ` (first: ${JSON.stringify(basics.firstH1)})` : ''}`,
+      '',
+      'Line-numbered HTML source:',
+      '```html',
+      numberedSource,
+      '```',
+    ].join('\n');
+
+    const ai = getAI();
+
+    initSseHeaders(res);
+    sseStarted = true;
+
+    const systemInstruction = buildHtmlAnalysisSystemInstruction();
+
+    await callWithRetry(
+      async () => {
+        const stream = await ai.models.generateContentStream({
+          model: chosenModel,
+          contents: promptBody,
+          config: { systemInstruction },
+        });
+
+        for await (const chunk of stream) {
+          if (isAborted()) {
+            throw new ClientDisconnectedError();
+          }
+          const chunkText = chunk.text || '';
+          if (chunkText) {
+            sentAnyChunk = true;
+            sendSseEvent(res, 'chunk', { text: chunkText });
+          }
+        }
+
+        if (!sentAnyChunk) {
+          throw new Error('Empty stream response');
+        }
+      },
+      isAborted,
+      () => !sentAnyChunk
+    );
+
+    if (!isAborted()) {
+      sendSseEvent(res, 'done', { ok: true });
+      res.end();
+    }
+  } catch (err) {
+    if (err instanceof ClientDisconnectedError || isAborted()) {
+      if (!res.writableEnded) res.end();
+      return;
+    }
+    console.error(`[AZIZ AI /api/analyze-html error] (model=${chosenModel}):`, err);
     const mapped = mapErrorToFriendlyResponse(err);
     if (sseStarted) {
       sendSseEvent(res, 'error', {
