@@ -21,7 +21,6 @@ import {
   MAX_VIDEO_BYTES,
   MAX_ZIP_BYTES,
   PAGES,
-  TRANSCRIBE_TIMEOUT_MS,
   type ChatModel,
 } from './constants';
 import type {
@@ -88,6 +87,69 @@ interface ApiErrorPayload {
   error?: string;
   errorCode?: string;
   errorType?: string;
+}
+
+interface SpeechRecognitionResultItem {
+  readonly transcript: string;
+}
+
+interface SpeechRecognitionResultLike {
+  readonly isFinal: boolean;
+  readonly length: number;
+  readonly [index: number]: SpeechRecognitionResultItem;
+}
+
+interface SpeechRecognitionEventLike extends Event {
+  readonly resultIndex: number;
+  readonly results: ArrayLike<SpeechRecognitionResultLike>;
+}
+
+interface SpeechRecognitionErrorEventLike extends Event {
+  readonly error: string;
+}
+
+interface SpeechRecognitionLike extends EventTarget {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  onresult: ((ev: SpeechRecognitionEventLike) => void) | null;
+  onerror: ((ev: SpeechRecognitionErrorEventLike) => void) | null;
+  onend: (() => void) | null;
+  start(): void;
+  stop(): void;
+  abort(): void;
+}
+
+type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
+
+function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
+  if (typeof window === 'undefined') return null;
+  const w = window as Window & {
+    SpeechRecognition?: SpeechRecognitionCtor;
+    webkitSpeechRecognition?: SpeechRecognitionCtor;
+  };
+  return w.SpeechRecognition || w.webkitSpeechRecognition || null;
+}
+
+function resolveSpeechLang(prefLang: string): string {
+  if (prefLang === 'ur') return 'ur-PK';
+  if (prefLang === 'hi') return 'hi-IN';
+  if (prefLang === 'en') return 'en-US';
+  if (prefLang === 'zh') return 'zh-CN';
+  const navLang = typeof navigator !== 'undefined' ? (navigator.language || '').toLowerCase() : '';
+  if (navLang.startsWith('hi')) return 'hi-IN';
+  if (navLang.startsWith('zh')) return 'zh-CN';
+  if (navLang.startsWith('ar')) return 'ar-SA';
+  return 'ur-PK';
+}
+
+function sanitizeExportFileName(title: string): string {
+  const cleaned = title
+    .replace(/[<>:"/\\|?*\u0000-\u001F]+/g, ' ')
+    .replace(/\s+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 60);
+  return cleaned || 'aziz-ai-chat';
 }
 
 async function safeReadJson<T>(res: Response): Promise<T | null> {
@@ -521,23 +583,29 @@ export default function App() {
   const [reactions, setReactions] = useState<Record<string, 'like' | 'dislike'>>({});
   const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
   const [isRecording, setIsRecording] = useState(false);
-  const [isTranscribing, setIsTranscribing] = useState(false);
+  const [chatSearch, setChatSearch] = useState('');
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
+  const [editingText, setEditingText] = useState('');
   const [userProfile, setUserProfile] = useState<string>(() => loadUserProfile());
   const [profileDraft, setProfileDraft] = useState<string>(() => loadUserProfile());
   const { isInstallable, isInstalled, isIOS, installApp } = usePWAInstall();
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const editTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
   const galleryInputRef = useRef<HTMLInputElement | null>(null);
   const filesInputRef = useRef<HTMLInputElement | null>(null);
   const attMenuRef = useRef<HTMLDivElement | null>(null);
+  const exportMenuRef = useRef<HTMLDivElement | null>(null);
   const previewUrlsRef = useRef<Set<string>>(new Set());
   const toastTimerRef = useRef<number | null>(null);
   const copyTimerRef = useRef<number | null>(null);
 
   const activeAbortRef = useRef<AbortController | null>(null);
   const activeStreamCleanupRef = useRef<(() => void) | null>(null);
+  const activeStreamStopKeepRef = useRef<(() => void) | null>(null);
   const pendingAttachmentsRef = useRef<Attachment[]>([]);
   pendingAttachmentsRef.current = pendingAttachments;
   const currentViewingRef = useRef<{
@@ -547,10 +615,10 @@ export default function App() {
   }>({ view, activeHomeId, arg });
   currentViewingRef.current = { view, activeHomeId, arg };
 
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const mediaStreamRef = useRef<MediaStream | null>(null);
-  const audioChunksRef = useRef<Blob[]>([]);
-  const micAbortRef = useRef<AbortController | null>(null);
+  const speechRecRef = useRef<SpeechRecognitionLike | null>(null);
+  const speechBaseTextRef = useRef('');
+  const inputTextRef = useRef(inputText);
+  inputTextRef.current = inputText;
 
   const ttsAbortRef = useRef<AbortController | null>(null);
   const audioElRef = useRef<HTMLAudioElement | null>(null);
@@ -646,7 +714,28 @@ export default function App() {
     setSpeakingMsgId(null);
   }, []);
 
+  const stopSpeechRecognition = useCallback((abort = false) => {
+    const rec = speechRecRef.current;
+    speechRecRef.current = null;
+    if (rec) {
+      rec.onresult = null;
+      rec.onerror = null;
+      rec.onend = null;
+      try {
+        if (abort) {
+          rec.abort();
+        } else {
+          rec.stop();
+        }
+      } catch {
+        // Ignore speech recognition stop errors
+      }
+    }
+    setIsRecording(false);
+  }, []);
+
   const stopActiveStreams = useCallback(() => {
+    activeStreamStopKeepRef.current = null;
     if (activeAbortRef.current) {
       activeAbortRef.current.abort();
       activeAbortRef.current = null;
@@ -657,6 +746,14 @@ export default function App() {
     }
     setIsBusy(false);
   }, []);
+
+  const handleStopGenerating = useCallback(() => {
+    if (activeStreamStopKeepRef.current) {
+      activeStreamStopKeepRef.current();
+      return;
+    }
+    stopActiveStreams();
+  }, [stopActiveStreams]);
 
   const revokePreviewUrl = useCallback((url?: string) => {
     if (!url) return;
@@ -680,12 +777,7 @@ export default function App() {
       }
       stopActiveStreams();
       stopAudio();
-      if (micAbortRef.current) {
-        micAbortRef.current.abort();
-      }
-      if (mediaStreamRef.current) {
-        mediaStreamRef.current.getTracks().forEach((t) => t.stop());
-      }
+      stopSpeechRecognition(true);
       previewUrlsRef.current.forEach((url) => {
         try {
           URL.revokeObjectURL(url);
@@ -695,7 +787,7 @@ export default function App() {
       });
       previewUrlsRef.current.clear();
     };
-  }, [stopActiveStreams, stopAudio]);
+  }, [stopActiveStreams, stopAudio, stopSpeechRecognition]);
 
   const activeProject = view === 'project' ? projects.find((p) => p.id === arg) || null : null;
   const activeHomeChat = activeHomeId ? homeChats.find((c) => c.id === activeHomeId) || null : null;
@@ -743,6 +835,26 @@ export default function App() {
   }, [previewAtt]);
 
   useEffect(() => {
+    if (!exportMenuOpen) return;
+    const handleOutside = (event: PointerEvent) => {
+      if (exportMenuRef.current && !exportMenuRef.current.contains(event.target as Node)) {
+        setExportMenuOpen(false);
+      }
+    };
+    const handleKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setExportMenuOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', handleOutside);
+    document.addEventListener('keydown', handleKey);
+    return () => {
+      document.removeEventListener('pointerdown', handleOutside);
+      document.removeEventListener('keydown', handleKey);
+    };
+  }, [exportMenuOpen]);
+
+  useEffect(() => {
     if (!viewingHtmlAtt) return;
     const handleKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
@@ -756,6 +868,9 @@ export default function App() {
   const navigate = useCallback(
     (nextView: ViewType, nextArg: string | null = null) => {
       stopAudio();
+      setExportMenuOpen(false);
+      setEditingMsgId(null);
+      setEditingText('');
       if (nextView === 'project' && nextArg && !projects.some((p) => p.id === nextArg)) {
         setView('projects');
         setArg(null);
@@ -928,6 +1043,9 @@ export default function App() {
         if (disposed) return;
         disposed = true;
         stopRevealTimer();
+        if (activeStreamStopKeepRef.current === stopKeepPartial) {
+          activeStreamStopKeepRef.current = null;
+        }
         if (activeStreamCleanupRef.current === cleanup) {
           activeStreamCleanupRef.current = null;
         }
@@ -937,6 +1055,48 @@ export default function App() {
         setIsBusy(false);
       };
 
+      const stopKeepPartial = () => {
+        if (finalized) return;
+        finalized = true;
+        const partialClean = shownText.trimStart();
+        cleanup();
+        opts.controller.abort();
+        if (partialClean) {
+          updateActiveMessages(
+            opts.targetView,
+            opts.targetId,
+            (msgs) =>
+              upsertBotMessage(msgs, {
+                id: opts.botId,
+                role: 'bot',
+                text: partialClean,
+                done: true,
+                isError: false,
+                statusNote: undefined,
+              }),
+            true,
+            opts.chatTitle
+          );
+        } else if (opts.restoreOnFail && opts.restoreOnFail.length > 0) {
+          updateActiveMessages(opts.targetView, opts.targetId, (msgs) => {
+            const out: ChatMessage[] = [];
+            for (const m of msgs) {
+              if (m.id === opts.botId) {
+                out.push(...opts.restoreOnFail!);
+              } else {
+                out.push(m);
+              }
+            }
+            return out;
+          });
+        } else {
+          updateActiveMessages(opts.targetView, opts.targetId, (msgs) =>
+            msgs.filter((m) => m.id !== opts.botId)
+          );
+        }
+      };
+
+      activeStreamStopKeepRef.current = stopKeepPartial;
       activeStreamCleanupRef.current = cleanup;
 
       const finalizeDone = (finalText: string) => {
@@ -1199,6 +1359,7 @@ export default function App() {
           }
         }
       } catch (err) {
+        if (finalized) return;
         if ((err as Error)?.name === 'AbortError' || opts.controller.signal.aborted) {
           cleanup();
           if (opts.restoreOnFail && opts.restoreOnFail.length > 0) {
@@ -1229,6 +1390,9 @@ export default function App() {
 
   const handleSend = async () => {
     if (isCurrentChatBusy || isPreparingFiles) return;
+    if (isRecording) {
+      stopSpeechRecognition(false);
+    }
     const text = inputText.trim();
     const attachmentsToSend = pendingAttachments;
 
@@ -2090,6 +2254,134 @@ export default function App() {
     });
   };
 
+  const handleStartEdit = (msg: ChatMessage) => {
+    if (isCurrentChatBusy || isPreparingFiles) return;
+    setEditingMsgId(msg.id);
+    setEditingText(msg.text);
+    window.requestAnimationFrame(() => {
+      editTextareaRef.current?.focus();
+    });
+  };
+
+  const handleCancelEdit = () => {
+    setEditingMsgId(null);
+    setEditingText('');
+  };
+
+  const handleSubmitEdit = async (targetMsg: ChatMessage) => {
+    if (isCurrentChatBusy || isPreparingFiles) return;
+    const nextText = editingText.trim();
+    const existingAtts =
+      targetMsg.attachments && targetMsg.attachments.length > 0
+        ? targetMsg.attachments
+        : targetMsg.attachment
+          ? [targetMsg.attachment]
+          : [];
+    if (!nextText && existingAtts.length === 0) {
+      toast('Write a message first');
+      return;
+    }
+    if (DAILY_LIMIT_ENABLED && getMessagesLeft() <= 0) {
+      setMessagesLeft(0);
+      return;
+    }
+
+    const targetView: 'home' | 'project' = view === 'project' && activeProject ? 'project' : 'home';
+    const targetId = targetView === 'project' && activeProject ? activeProject.id : activeHomeId;
+    if (!targetId) return;
+
+    const msgIdx = activeMsgs.findIndex((m) => m.id === targetMsg.id);
+    if (msgIdx < 0) return;
+
+    stopAudio();
+    const chatTitle =
+      targetView === 'project' ? activeProject?.name || 'Projects' : activeHomeChat?.title || 'AZIZ AI';
+
+    const updatedUserMsg: ChatMessage = {
+      ...targetMsg,
+      text: nextText,
+    };
+    const conversationForApi = [...activeMsgs.slice(0, msgIdx), updatedUserMsg];
+    const recentMessages = conversationForApi
+      .filter((m) => !m.isError)
+      .slice(-MAX_CONTEXT_MESSAGES);
+    const profileToSend = userProfile.trim().slice(0, MAX_USER_PROFILE_CHARS);
+    const previousTail = activeMsgs.slice(msgIdx + 1);
+    const newBotId = uid();
+    const botPlaceholder: ChatMessage = {
+      id: newBotId,
+      role: 'bot',
+      text: '',
+      done: false,
+    };
+
+    setEditingMsgId(null);
+    setEditingText('');
+    updateActiveMessages(
+      targetView,
+      targetId,
+      () => [...conversationForApi, botPlaceholder],
+      false,
+      chatTitle
+    );
+    setIsBusy(true);
+    window.requestAnimationFrame(scrollDown);
+
+    const controller = new AbortController();
+    activeAbortRef.current = controller;
+
+    await streamSseRequest({
+      url: '/api/chat',
+      body: JSON.stringify({
+        model: chatModel,
+        defaultLang: prefs.lang,
+        userProfile: profileToSend || undefined,
+        messages: recentMessages.map((m) => {
+          const rawAtts =
+            m.attachments && m.attachments.length > 0
+              ? m.attachments
+              : m.attachment
+                ? [m.attachment]
+                : [];
+
+          const apiAtts = rawAtts
+            .filter((a) => {
+              if (a.isZip) return false;
+              if (a.fileUri) {
+                if (a.expiresAt) {
+                  const expMs = Date.parse(a.expiresAt);
+                  if (Number.isFinite(expMs) && Date.now() >= expMs - 60_000) {
+                    return false;
+                  }
+                }
+                return true;
+              }
+              return Boolean(a.data);
+            })
+            .map((a) => ({
+              name: a.name,
+              mimeType: a.mimeType,
+              data: a.fileUri ? undefined : a.data,
+              fileUri: a.fileUri,
+            }));
+
+          return {
+            role: m.role,
+            text: m.text,
+            isError: m.isError,
+            attachments: apiAtts.length > 0 ? apiAtts : undefined,
+          };
+        }),
+      }),
+      targetView,
+      targetId,
+      botId: newBotId,
+      chatTitle,
+      restoreOnFail: previousTail,
+      controller,
+    });
+  };
+
   const handleCopy = async (m: ChatMessage) => {
     const ok = await copyTextWithFallback(m.text);
     if (!ok) {
@@ -2261,182 +2553,87 @@ export default function App() {
     }
   };
 
-  const handleMicClick = async () => {
-    if (isTranscribing) return;
-
+  const handleMicClick = () => {
     if (isRecording) {
-      mediaRecorderRef.current?.stop();
+      stopSpeechRecognition(false);
+      hideToast();
+      window.requestAnimationFrame(() => {
+        growTextarea();
+        textareaRef.current?.focus();
+      });
       return;
     }
 
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      toast('Microphone is not supported in this browser.');
+    const SpeechRecCtor = getSpeechRecognitionCtor();
+    if (!SpeechRecCtor) {
+      toast('آپ کا براؤزر وائس ٹائپنگ سپورٹ نہیں کرتا۔ Chrome یا Edge استعمال کریں۔', false, 3800);
       return;
     }
 
     try {
-      let stream: MediaStream;
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            channelCount: 1,
-            sampleRate: 16000,
-            echoCancellation: true,
-            noiseSuppression: true,
-          },
-        });
-      } catch (constraintErr) {
-        const errName = (constraintErr as { name?: string })?.name || '';
-        if (errName === 'OverconstrainedError' || errName === 'ConstraintNotSatisfiedError') {
-          stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const recognition = new SpeechRecCtor();
+      recognition.continuous = true;
+      recognition.interimResults = true;
+      recognition.lang = resolveSpeechLang(prefs.lang);
+
+      speechBaseTextRef.current = inputTextRef.current.trimEnd();
+
+      recognition.onresult = (event) => {
+        let finalChunk = '';
+        let interimChunk = '';
+
+        for (let i = 0; i < event.results.length; i++) {
+          const result = event.results[i];
+          const text = result?.[0]?.transcript || '';
+          if (!text) continue;
+          if (result.isFinal) {
+            finalChunk = finalChunk ? `${finalChunk.trimEnd()} ${text.trim()}` : text.trim();
+          } else {
+            interimChunk += text;
+          }
+        }
+
+        const spoken = [finalChunk, interimChunk.trim()].filter(Boolean).join(' ').trim();
+        const combined = [speechBaseTextRef.current, spoken].filter(Boolean).join(' ');
+        setInputText(combined);
+      };
+
+      recognition.onerror = (event) => {
+        const code = event?.error || '';
+        if (code === 'aborted') return;
+        if (code === 'not-allowed' || code === 'service-not-allowed') {
+          toast('Microphone permission denied. Please allow access in your browser.', false, 3500);
+        } else if (code === 'audio-capture') {
+          toast('No microphone found on this device.', false, 3500);
+        } else if (code === 'network') {
+          toast(FRIENDLY_ERRORS.NETWORK_ERROR, false, 3500);
+        } else if (code === 'no-speech') {
+          toast('کوئی آواز سنائی نہیں دی۔', false, 2500);
         } else {
-          throw constraintErr;
+          toast(FRIENDLY_ERRORS.UNKNOWN, false, 3000);
         }
-      }
-      mediaStreamRef.current = stream;
-
-      const candidates = [
-        'audio/webm;codecs=opus',
-        'audio/webm',
-        'audio/mp4;codecs=mp4a.40.2',
-        'audio/mp4',
-        'audio/ogg;codecs=opus',
-        'audio/ogg',
-      ];
-      const supportedType = candidates.find(
-        (t) => typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(t)
-      );
-
-      const recorderOptions: MediaRecorderOptions = {
-        audioBitsPerSecond: 24000,
-        ...(supportedType ? { mimeType: supportedType } : {}),
+        stopSpeechRecognition(false);
       };
 
-      let recorder: MediaRecorder;
-      try {
-        recorder = new MediaRecorder(stream, recorderOptions);
-      } catch {
-        recorder = supportedType
-          ? new MediaRecorder(stream, { mimeType: supportedType })
-          : new MediaRecorder(stream);
-      }
-
-      audioChunksRef.current = [];
-      recorder.ondataavailable = (e) => {
-        if (e.data && e.data.size > 0) {
-          audioChunksRef.current.push(e.data);
-        }
-      };
-
-      recorder.onstop = async () => {
-        setIsRecording(false);
-        stream.getTracks().forEach((t) => t.stop());
-        mediaStreamRef.current = null;
-        mediaRecorderRef.current = null;
-
-        const mimeType = recorder.mimeType || supportedType || 'audio/webm';
-        const blob = new Blob(audioChunksRef.current, { type: mimeType });
-        audioChunksRef.current = [];
-
-        if (blob.size === 0) {
-          toast('No audio recorded');
-          return;
-        }
-
-        setIsTranscribing(true);
-        toast('لکھ رہا ہوں...', true);
-
-        const controller = new AbortController();
-        micAbortRef.current = controller;
-        let timedOut = false;
-        const timeoutTimer = window.setTimeout(() => {
-          timedOut = true;
-          controller.abort();
-        }, TRANSCRIBE_TIMEOUT_MS);
-
-        try {
-          const base64 = await new Promise<string>((resolve, reject) => {
-            const reader = new FileReader();
-            reader.onload = () => {
-              const result = typeof reader.result === 'string' ? reader.result : '';
-              const comma = result.indexOf(',');
-              resolve(comma >= 0 ? result.slice(comma + 1) : result);
-            };
-            reader.onerror = () => reject(new Error('Failed to read recorded audio.'));
-            reader.readAsDataURL(blob);
-          });
-
-          const res = await fetch('/api/transcribe', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            signal: controller.signal,
-            body: JSON.stringify({ audioBase64: base64, mimeType }),
-          });
-          if (!res.ok) {
-            const errData = await safeReadJson<ApiErrorPayload>(res);
-            const friendlyErr = resolveClientErrorMessage(res, errData, null);
-            toast(friendlyErr, false, 3500);
-            return;
-          }
-
-          const data = await safeReadJson<{
-            text?: string;
-            error?: string;
-            errorCode?: string;
-            errorType?: string;
-          }>(res);
-
-          if (!data || data.error) {
-            const friendlyErr = resolveClientErrorMessage(res, data, null);
-            toast(friendlyErr, false, 3500);
-            return;
-          }
-
-          const transcript = (data.text || '').trim();
-          if (!transcript) {
-            toast('No speech detected');
-            return;
-          }
-
+      recognition.onend = () => {
+        if (speechRecRef.current === recognition) {
+          speechRecRef.current = null;
+          setIsRecording(false);
           hideToast();
-          setInputText((prev) => (prev ? `${prev.trimEnd()} ${transcript}` : transcript));
           window.requestAnimationFrame(() => {
             growTextarea();
             textareaRef.current?.focus();
           });
-        } catch (err) {
-          if (timedOut) {
-            toast(FRIENDLY_ERRORS.TRANSCRIBE_TIMEOUT, false, 3500);
-            return;
-          }
-          if ((err as Error)?.name === 'AbortError') {
-            hideToast();
-            return;
-          }
-          const friendlyErr = resolveClientErrorMessage(null, null, err);
-          toast(friendlyErr, false, 3500);
-        } finally {
-          window.clearTimeout(timeoutTimer);
-          if (micAbortRef.current === controller) {
-            micAbortRef.current = null;
-          }
-          setIsTranscribing(false);
         }
       };
 
-      mediaRecorderRef.current = recorder;
-      recorder.start();
+      speechRecRef.current = recognition;
+      recognition.start();
       setIsRecording(true);
       toast('سن رہا ہوں...', true);
-    } catch (err) {
-      const name = (err as { name?: string })?.name || '';
-      if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || name === 'SecurityError') {
-        toast('Microphone permission denied. Please allow access in your browser.');
-      } else if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
-        toast('No microphone found on this device.');
-      } else {
-        toast(FRIENDLY_ERRORS.UNKNOWN);
-      }
+    } catch {
+      stopSpeechRecognition(true);
+      toast('آپ کا براؤزر وائس ٹائپنگ سپورٹ نہیں کرتا۔ Chrome یا Edge استعمال کریں۔', false, 3800);
     }
   };
 
@@ -2833,6 +3030,67 @@ export default function App() {
     }
   };
 
+  const handleExportChat = (format: 'txt' | 'md') => {
+    setExportMenuOpen(false);
+    if (!isChatView || activeMsgs.length === 0) return;
+
+    const title = topTitle || 'AZIZ AI Chat';
+    const exportedAt = new Date().toLocaleString();
+    const lines: string[] = [];
+
+    if (format === 'md') {
+      lines.push(`# ${title}`, '', `*Exported: ${exportedAt}*`, '');
+      for (const m of activeMsgs) {
+        if (!m.text && (!m.attachments || m.attachments.length === 0)) continue;
+        lines.push(m.role === 'user' ? '### User' : '### AZIZ AI', '');
+        const atts =
+          m.attachments && m.attachments.length > 0
+            ? m.attachments
+            : m.attachment
+              ? [m.attachment]
+              : [];
+        if (atts.length > 0) {
+          lines.push(`_Attachments: ${atts.map((a) => a.name).join(', ')}_`, '');
+        }
+        if (m.text) lines.push(m.text, '');
+        lines.push('---', '');
+      }
+    } else {
+      lines.push(title, `Exported: ${exportedAt}`, '='.repeat(40), '');
+      for (const m of activeMsgs) {
+        if (!m.text && (!m.attachments || m.attachments.length === 0)) continue;
+        lines.push(m.role === 'user' ? 'User:' : 'AZIZ AI:');
+        const atts =
+          m.attachments && m.attachments.length > 0
+            ? m.attachments
+            : m.attachment
+              ? [m.attachment]
+              : [];
+        if (atts.length > 0) {
+          lines.push(`[Attachments: ${atts.map((a) => a.name).join(', ')}]`);
+        }
+        if (m.text) lines.push(m.text);
+        lines.push('', '-'.repeat(30), '');
+      }
+    }
+
+    try {
+      const mime = format === 'md' ? 'text/markdown;charset=utf-8' : 'text/plain;charset=utf-8';
+      const blob = new Blob([lines.join('\n')], { type: mime });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${sanitizeExportFileName(title)}.${format}`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      toast('چیٹ ڈاؤن لوڈ ہو گئی۔');
+    } catch {
+      toast(FRIENDLY_ERRORS.UNKNOWN);
+    }
+  };
+
   const toggleSide = () => {
     if (isNarrow()) {
       setMobileOpen((prev) => !prev);
@@ -2861,6 +3119,14 @@ export default function App() {
             : PAGES[arg || 'help']?.[0] || 'AZIZ AI';
 
   const activeNavKey = view === 'project' ? 'projects' : view === 'page' ? arg : view;
+  const trimmedSearch = chatSearch.trim().toLowerCase();
+  const filteredHomeChats = trimmedSearch
+    ? homeChats.filter(
+        (chat) =>
+          chat.title.toLowerCase().includes(trimmedSearch) ||
+          chat.msgs.some((msg) => msg.text.toLowerCase().includes(trimmedSearch))
+      )
+    : homeChats;
 
   return (
     <div className={`app${collapsed ? ' collapsed' : ''}`} id="app">
@@ -2918,11 +3184,39 @@ export default function App() {
           </button>
         </nav>
 
+        {homeChats.length > 0 && (
+          <div className="hist-search">
+            <Icon name="search" />
+            <input
+              type="text"
+              value={chatSearch}
+              dir={chatSearch ? dirOf(chatSearch) : 'ltr'}
+              placeholder="Search chats..."
+              aria-label="Search chats"
+              onChange={(e) => setChatSearch(e.target.value)}
+            />
+            {chatSearch && (
+              <button
+                type="button"
+                className="hist-search-clear"
+                aria-label="Clear search"
+                onClick={() => setChatSearch('')}
+              >
+                <Icon name="x" />
+              </button>
+            )}
+          </div>
+        )}
+
         <div className="hist-wrap" id="hist">
           {homeChats.length === 0 ? (
             <p className="hist-empty">Your chats will appear here.</p>
+          ) : filteredHomeChats.length === 0 ? (
+            <p className="hist-empty" dir="rtl">
+              کوئی چیٹ نہیں ملی۔
+            </p>
           ) : (
-            homeChats.map((chat) => (
+            filteredHomeChats.map((chat) => (
               <button
                 key={chat.id}
                 className={`hist${view === 'home' && activeHomeId === chat.id ? ' active' : ''}`}
@@ -2978,9 +3272,49 @@ export default function App() {
           <div className="top-title" id="title">
             {topTitle}
           </div>
-          <button className="ibtn share" id="share" aria-label="Share" onClick={handleShare}>
-            <Icon name="share" />
-          </button>
+          <div className="top-actions">
+            {isChatView && activeMsgs.length > 0 && (
+              <div className="export-wrap" ref={exportMenuRef}>
+                <button
+                  type="button"
+                  className="ibtn"
+                  id="exportChat"
+                  aria-label="Export chat"
+                  title="Export chat"
+                  aria-expanded={exportMenuOpen}
+                  aria-haspopup="menu"
+                  onClick={() => setExportMenuOpen((prev) => !prev)}
+                >
+                  <Icon name="download" />
+                </button>
+                {exportMenuOpen && (
+                  <div className="export-menu" role="menu" aria-label="Export format">
+                    <button
+                      type="button"
+                      className="export-item"
+                      role="menuitem"
+                      onClick={() => handleExportChat('txt')}
+                    >
+                      <Icon name="file" />
+                      <span>Download TXT</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="export-item"
+                      role="menuitem"
+                      onClick={() => handleExportChat('md')}
+                    >
+                      <Icon name="file" />
+                      <span>Download Markdown</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+            <button className="ibtn share" id="share" aria-label="Share" onClick={handleShare}>
+              <Icon name="share" />
+            </button>
+          </div>
         </header>
 
         <div className="scroll" id="scroll" ref={scrollRef}>
@@ -2997,31 +3331,88 @@ export default function App() {
                 {activeMsgs.map((m, msgIdx) =>
                   m.role === 'user' ? (
                     <div className="msg user" key={m.id}>
-                      <div className="bubble" dir={dirOf(m.text)}>
-                        {(() => {
-                          const msgAttachments =
-                            m.attachments && m.attachments.length > 0
-                              ? m.attachments
-                              : m.attachment
-                                ? [m.attachment]
-                                : [];
-                          if (msgAttachments.length === 0) return null;
-                          return (
-                            <div className="bubble-atts" dir="ltr">
-                              {msgAttachments.map((att, idx) => (
-                                <div
-                                  className="bubble-att"
-                                  key={att.id || `${att.name}-${idx}`}
-                                  title={att.name}
-                                >
-                                  <span>{att.name}</span>
+                      {editingMsgId === m.id ? (
+                        <div className="edit-box">
+                          <textarea
+                            ref={editTextareaRef}
+                            rows={3}
+                            dir={editingText ? dirOf(editingText) : 'ltr'}
+                            value={editingText}
+                            aria-label="Edit message"
+                            onChange={(e) => setEditingText(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Escape') {
+                                handleCancelEdit();
+                              } else if (
+                                e.key === 'Enter' &&
+                                !e.shiftKey &&
+                                !e.nativeEvent.isComposing &&
+                                isDesktopPointer()
+                              ) {
+                                e.preventDefault();
+                                handleSubmitEdit(m);
+                              }
+                            }}
+                          />
+                          <div className="edit-actions">
+                            <button
+                              type="button"
+                              className="edit-btn cancel"
+                              onClick={handleCancelEdit}
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              className="edit-btn save"
+                              disabled={isCurrentChatBusy || isPreparingFiles}
+                              onClick={() => handleSubmitEdit(m)}
+                            >
+                              Send
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="user-col">
+                          <div className="bubble" dir={dirOf(m.text)}>
+                            {(() => {
+                              const msgAttachments =
+                                m.attachments && m.attachments.length > 0
+                                  ? m.attachments
+                                  : m.attachment
+                                    ? [m.attachment]
+                                    : [];
+                              if (msgAttachments.length === 0) return null;
+                              return (
+                                <div className="bubble-atts" dir="ltr">
+                                  {msgAttachments.map((att, idx) => (
+                                    <div
+                                      className="bubble-att"
+                                      key={att.id || `${att.name}-${idx}`}
+                                      title={att.name}
+                                    >
+                                      <span>{att.name}</span>
+                                    </div>
+                                  ))}
                                 </div>
-                              ))}
-                            </div>
-                          );
-                        })()}
-                        {m.text ? <div>{m.text}</div> : null}
-                      </div>
+                              );
+                            })()}
+                            {m.text ? <div>{m.text}</div> : null}
+                          </div>
+                          <div className="user-acts" dir="ltr">
+                            <button
+                              type="button"
+                              className="act"
+                              aria-label="Edit message"
+                              title="Edit"
+                              disabled={isCurrentChatBusy || isPreparingFiles}
+                              onClick={() => handleStartEdit(m)}
+                            >
+                              <Icon name="edit" />
+                            </button>
+                          </div>
+                        </div>
+                      )}
                     </div>
                   ) : (
                     <div className="msg bot" key={m.id}>
@@ -3529,27 +3920,38 @@ export default function App() {
                 }}
               />
               <button
+                type="button"
                 className={`tbtn${isRecording ? ' rec' : ''}`}
                 id="mic"
-                aria-label="Voice input"
-                disabled={isTranscribing}
+                aria-label={isRecording ? 'Stop voice input' : 'Voice input'}
+                title={isRecording ? 'Stop voice input' : 'Voice input'}
                 onClick={handleMicClick}
               >
                 <Icon name="mic" />
               </button>
-              <button
-                className="send"
-                id="send"
-                aria-label="Send message"
-                disabled={
-                  isCurrentChatBusy ||
-                  isPreparingFiles ||
-                  (DAILY_LIMIT_ENABLED && messagesLeft <= 0)
-                }
-                onClick={handleSend}
-              >
-                <Icon name="up" />
-              </button>
+              {isCurrentChatBusy ? (
+                <button
+                  type="button"
+                  className="send"
+                  id="stopGen"
+                  aria-label="Stop generating"
+                  title="Stop"
+                  onClick={handleStopGenerating}
+                >
+                  <Icon name="stop" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="send"
+                  id="send"
+                  aria-label="Send message"
+                  disabled={isPreparingFiles || (DAILY_LIMIT_ENABLED && messagesLeft <= 0)}
+                  onClick={handleSend}
+                >
+                  <Icon name="up" />
+                </button>
+              )}
             </div>
             {DAILY_LIMIT_ENABLED && (
               <p className="note" id="note">
