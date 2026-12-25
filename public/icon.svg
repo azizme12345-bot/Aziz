@@ -1,8 +1,19 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <rect width="512" height="512" fill="#10a37f" />
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#313640" />
+      <stop offset="100%" stop-color="#191d26" />
+    </linearGradient>
+    <linearGradient id="gold" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffca7a" />
+      <stop offset="50%" stop-color="#f78936" />
+      <stop offset="100%" stop-color="#e35d26" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)" />
   <path
-    fill="#ffffff"
+    fill="url(#gold)"
     fill-rule="evenodd"
-    d="M232 126h48l96 260h-49l-24-66H209l-24 66h-49l96-260zm24 60l-35 96h70l-35-96z"
+    d="M232 132h48l96 254h-49l-24-66H209l-24 66h-49l96-254zm24 60l-35 94h70l-35-94z"
   />
 </svg>

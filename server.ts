@@ -7,7 +7,9 @@ import { fileURLToPath } from 'url';
 import {
   handleAnalyzeHtml,
   handleAnalyzeZip,
+  handleBookChat,
   handleChat,
+  handleReadBook,
   handleTranscribe,
   handleTts,
   handleUploadVideo,
@@ -29,6 +31,8 @@ async function startServer() {
 
   app.post('/api/video-status', (req: Request, res: Response) => handleVideoStatus(req, res));
   app.post('/api/chat', (req: Request, res: Response) => handleChat(req, res));
+  app.post('/api/book-chat', (req: Request, res: Response) => handleBookChat(req, res));
+  app.post('/api/read-book', (req: Request, res: Response) => handleReadBook(req, res));
   app.post('/api/analyze-zip', (req: Request, res: Response) => handleAnalyzeZip(req, res));
   app.post('/api/analyze-html', (req: Request, res: Response) => handleAnalyzeHtml(req, res));
   app.post('/api/transcribe', (req: Request, res: Response) => handleTranscribe(req, res));

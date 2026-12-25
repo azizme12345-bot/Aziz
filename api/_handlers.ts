@@ -1826,3 +1826,348 @@ export async function handleTts(req: ApiRequest, res: ServerResponse): Promise<v
     });
   }
 }
+
+interface ReadBookRequestBody {
+  pdfBase64?: string;
+  fileName?: string;
+  model?: string;
+}
+
+export async function handleReadBook(req: ApiRequest, res: ServerResponse): Promise<void> {
+  if (req.method && req.method !== 'POST') {
+    sendJson(res, 405, { error: URDU_ERRORS.UNKNOWN, errorCode: 'UNKNOWN' });
+    return;
+  }
+
+  const isAborted = attachAbortWatcher(res);
+  let tempFilePath: string | null = null;
+  let geminiFile: any = null;
+
+  try {
+    const body = await readJsonBody<ReadBookRequestBody>(req);
+    const { pdfBase64, fileName: rawFileName, model: requestedModel } = body;
+    const chosenModel = resolveChatModel(requestedModel);
+
+    if (!pdfBase64 || typeof pdfBase64 !== 'string') {
+      sendJson(res, 400, { error: 'یہ کتاب نہیں پڑھی جا سکی۔ دوسری فائل آزمائیں۔', errorCode: 'INVALID_BOOK' });
+      return;
+    }
+
+    const pdfBuffer = Buffer.from(pdfBase64, 'base64');
+    if (pdfBuffer.length === 0 || pdfBuffer.length > 20 * 1024 * 1024) {
+      sendJson(res, 400, { error: 'کتاب کا سائز 20 MB سے زیادہ نہیں ہونا چاہیے۔', errorCode: 'BOOK_TOO_LARGE' });
+      return;
+    }
+
+    const fileName = (rawFileName || 'book.pdf').replace(/[\r\n\0]/g, '').slice(0, 120);
+    tempFilePath = path.resolve(os.tmpdir(), `aziz-pdf-${crypto.randomUUID()}.pdf`);
+    await fs.promises.writeFile(tempFilePath, pdfBuffer);
+
+    const ai = getAI();
+    const uploadPath = tempFilePath;
+    geminiFile = await callWithRetry(
+      () =>
+        ai.files.upload({
+          file: uploadPath,
+          config: {
+            mimeType: 'application/pdf',
+            displayName: fileName,
+          },
+        }),
+      isAborted
+    );
+
+    if (!geminiFile?.name || !geminiFile?.uri) {
+      throw new Error('Failed to upload PDF to Gemini Files API');
+    }
+
+    let fileState = geminiFile.state;
+    let attempts = 0;
+    while (fileState !== 'ACTIVE' && attempts < 30) {
+      if (isAborted()) throw new ClientDisconnectedError();
+      await sleep(2000, isAborted);
+      const info = await ai.files.get({ name: geminiFile.name });
+      fileState = info.state;
+      if (fileState === 'FAILED') {
+        throw new Error('Gemini file processing failed');
+      }
+      attempts++;
+    }
+
+    const promptText = `Analyze this PDF book comprehensively. Return ONLY a valid JSON object (no markdown, no backticks, raw JSON string) with this exact structure:
+{
+  "title": "Book title",
+  "language": "english" or "urdu",
+  "table_of_contents": [{"chapter": "Chapter name", "page_from": 1, "page_to": 10}],
+  "main_topics": ["Topic 1", ... up to 10 items in book order],
+  "pages": [
+    {
+      "page_from": 1,
+      "page_to": 10,
+      "note": "Summary note of under 80 words covering this ~10-page range."
+    }
+  ]
+}
+Cover the entire book page by page ranges of about 10 pages. Page numbers follow PDF page order.`;
+
+    const response = await callWithRetry(
+      () =>
+        ai.models.generateContent({
+          model: chosenModel,
+          contents: [
+            createPartFromUri(geminiFile.uri, 'application/pdf'),
+            { text: promptText },
+          ],
+        }),
+      isAborted
+    );
+
+    const rawText = (response.text || '').trim();
+    const jsonStr = rawText.replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/\s*```$/, '').trim();
+
+    let bookData: any;
+    try {
+      bookData = JSON.parse(jsonStr);
+    } catch {
+      const match = jsonStr.match(/\{[\s\S]*\}/);
+      if (match) {
+        bookData = JSON.parse(match[0]);
+      } else {
+        throw new Error('Invalid JSON returned by model');
+      }
+    }
+
+    const bookId = `book_${crypto.randomUUID()}`;
+    const fullBookRecord = {
+      id: bookId,
+      title: typeof bookData.title === 'string' ? bookData.title : fileName,
+      language: typeof bookData.language === 'string' ? bookData.language : 'urdu',
+      table_of_contents: Array.isArray(bookData.table_of_contents) ? bookData.table_of_contents : [],
+      main_topics: Array.isArray(bookData.main_topics) ? bookData.main_topics : [],
+      pages: Array.isArray(bookData.pages) ? bookData.pages : [],
+      date: Date.now(),
+      geminiFileUri: geminiFile.uri,
+      geminiFileName: geminiFile.name,
+    };
+
+    const blobPath = `books/${bookId}.json`;
+    let savedToBlob = false;
+    try {
+      const { put } = await import('@vercel/blob');
+      if (process.env.BLOB_READ_WRITE_TOKEN) {
+        await put(blobPath, JSON.stringify(fullBookRecord), {
+          access: 'private',
+          addRandomSuffix: false,
+          contentType: 'application/json',
+        });
+        savedToBlob = true;
+      }
+    } catch (blobErr) {
+      console.warn('[AZIZ AI] Vercel blob storage skipped/failed, using local fallback:', blobErr);
+    }
+
+    if (!savedToBlob) {
+      const fallbackDir = path.resolve(os.tmpdir(), 'aziz-books');
+      await fs.promises.mkdir(fallbackDir, { recursive: true }).catch(() => {});
+      await fs.promises.writeFile(path.join(fallbackDir, `${bookId}.json`), JSON.stringify(fullBookRecord), 'utf8');
+    }
+
+    sendJson(res, 200, {
+      bookId,
+      title: fullBookRecord.title,
+      summary: {
+        id: bookId,
+        title: fullBookRecord.title,
+        date: fullBookRecord.date,
+      },
+      message: 'کتاب پڑھ لی گئی ہے۔ اب آپ اس کے بارے میں پوچھ سکتے ہیں۔',
+    });
+  } catch (err) {
+    if (err instanceof ClientDisconnectedError || isAborted()) {
+      if (!res.writableEnded) res.end();
+      return;
+    }
+    console.error('[AZIZ AI /api/read-book error]:', err);
+    sendJson(res, 400, {
+      error: 'یہ کتاب نہیں پڑھی جا سکی۔ دوسری فائل آزمائیں۔',
+      errorCode: 'BOOK_READ_FAILED',
+    });
+  } finally {
+    if (tempFilePath) {
+      await fs.promises.unlink(tempFilePath).catch(() => {});
+    }
+  }
+}
+
+interface BookChatRequestBody {
+  bookId?: string;
+  userPrompt?: string;
+  model?: string;
+  history?: Array<{ role: 'user' | 'bot'; text: string }>;
+}
+
+export async function handleBookChat(req: ApiRequest, res: ServerResponse): Promise<void> {
+  if (req.method && req.method !== 'POST') {
+    sendJson(res, 405, { error: URDU_ERRORS.UNKNOWN, errorCode: 'UNKNOWN' });
+    return;
+  }
+
+  const isAborted = attachAbortWatcher(res);
+  const abortCtrl = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) abortCtrl.abort();
+  });
+
+  let sseStarted = false;
+  let sentAnyChunk = false;
+  let chosenModel: ChatModel = DEFAULT_CHAT_MODEL;
+
+  try {
+    const body = await readJsonBody<BookChatRequestBody>(req);
+    const { bookId, userPrompt, model: requestedModel, history } = body;
+    chosenModel = resolveChatModel(requestedModel);
+
+    if (!bookId || typeof bookId !== 'string' || !userPrompt || typeof userPrompt !== 'string') {
+      sendJson(res, 400, { error: URDU_ERRORS.UNKNOWN, errorCode: 'UNKNOWN' });
+      return;
+    }
+
+    let bookData: any = null;
+    try {
+      const { head } = await import('@vercel/blob');
+      const blobPath = `books/${bookId}.json`;
+      const info = await head(blobPath);
+      if (info?.url) {
+        const resp = await fetch(info.url);
+        if (resp.ok) {
+          bookData = await resp.json();
+        }
+      }
+    } catch {
+      try {
+        const fallbackPath = path.resolve(os.tmpdir(), 'aziz-books', `${bookId}.json`);
+        const raw = await fs.promises.readFile(fallbackPath, 'utf8');
+        bookData = JSON.parse(raw);
+      } catch (e) {
+        console.error('[AZIZ AI] Failed to load book data:', e);
+      }
+    }
+
+    if (!bookData) {
+      sendJson(res, 404, { error: 'کتاب کا ریکارڈ نہیں ملا۔', errorCode: 'BOOK_NOT_FOUND' });
+      return;
+    }
+
+    const promptLower = userPrompt.toLowerCase();
+    const pages = Array.isArray(bookData.pages) ? bookData.pages : [];
+    let selectedPages = pages.slice(0, 15);
+    const pageNumMatch = userPrompt.match(/(?:صفحہ|page)\s*(\d+)(?:\s*(?:سے|to|-)\s*(\d+))?/i);
+    if (pageNumMatch) {
+      const p1 = Number(pageNumMatch[1]);
+      const p2 = pageNumMatch[2] ? Number(pageNumMatch[2]) : p1;
+      selectedPages = pages.filter((p: any) => p.page_to >= p1 && p.page_from <= p2);
+      if (selectedPages.length === 0) selectedPages = pages.slice(0, 15);
+    } else {
+      const matched = pages.filter((p: any) => {
+        const note = String(p.note || '').toLowerCase();
+        return promptLower.split(' ').some((w) => w.length > 3 && note.includes(w));
+      });
+      if (matched.length > 0) {
+        selectedPages = matched.slice(0, 15);
+      }
+    }
+
+    const contextContext = [
+      `Book Title: ${bookData.title}`,
+      `Table of Contents: ${JSON.stringify(bookData.table_of_contents)}`,
+      `Main Topics: ${JSON.stringify(bookData.main_topics)}`,
+      `Relevant Page Notes:\n${selectedPages.map((p: any) => `[Pages ${p.page_from}-${p.page_to}]: ${p.note}`).join('\n')}`,
+    ].join('\n\n');
+
+    const systemInstruction = [
+      'You are AZIZ AI, a knowledgeable, kind, and precise book reader assistant.',
+      'Rules for answering:',
+      '1. Answer strictly and only from the provided book context and page notes. If the answer is not in them, say so in one line.',
+      '2. Kinds of request:',
+      '   - "یہ کیا ہے / مشکل کیا ہے / یہ کیسے کرنا ہے / یہ کیا کہا جا رہا ہے": explain in simple words, 3 to 6 lines, with one small example if helpful.',
+      '   - "کتاب کا خلاصہ": what the book is about, who it helps and how, in under 8 lines.',
+      '   - "مین ٹاپکس" or "اس میں کیا کیا ہے": the main topics, one line each, in book order.',
+      '   - "صفحہ X سے Y تک بتاؤ": the page notes for that range, with one heading per page or range.',
+      '   - Translation: when asked to translate a page range into English or Urdu, provide the translation as plain text with no code block.',
+      '3. Accuracy: never invent page numbers, quotes, or facts. When a quote or number matters, state once that the user should check the original page.',
+      '4. Answer in Urdu by default, unless the user asks for another language in chat. Keep answers short.',
+    ].join('\n');
+
+    const chatContents: ChatTurn[] = [];
+    if (Array.isArray(history)) {
+      for (const h of history.slice(-6)) {
+        chatContents.push({
+          role: h.role === 'bot' ? 'model' : 'user',
+          parts: [{ text: h.text }],
+        });
+      }
+    }
+    chatContents.push({
+      role: 'user',
+      parts: [{ text: `${contextContext}\n\nUser Question: ${userPrompt}` }],
+    });
+
+    const ai = getAI();
+    initSseHeaders(res);
+    sseStarted = true;
+
+    await callWithRetry(
+      () =>
+        runWithLowestThinking(async (thinkingLevel) => {
+          const stream = await ai.models.generateContentStream({
+            model: chosenModel,
+            contents: chatContents,
+            config: {
+              systemInstruction,
+              thinkingConfig: { thinkingLevel },
+              abortSignal: abortCtrl.signal,
+            },
+          });
+
+          for await (const chunk of stream) {
+            if (isAborted()) throw new ClientDisconnectedError();
+            const chunkText = chunk.text || '';
+            if (chunkText) {
+              sentAnyChunk = true;
+              sendSseEvent(res, 'chunk', { text: chunkText });
+            }
+          }
+          if (!sentAnyChunk) throw new Error('Empty stream response');
+        }),
+      isAborted,
+      () => !sentAnyChunk
+    );
+
+    if (!isAborted()) {
+      sendSseEvent(res, 'done', { ok: true });
+      res.end();
+    }
+  } catch (err) {
+    if (err instanceof ClientDisconnectedError || isAborted()) {
+      if (!res.writableEnded) res.end();
+      return;
+    }
+    console.error('[AZIZ AI /api/book-chat error]:', err);
+    const mapped = mapErrorToFriendlyResponse(err);
+    if (sseStarted) {
+      sendSseEvent(res, 'error', {
+        error: mapped.error,
+        errorCode: mapped.errorCode,
+        errorType: mapped.errorType,
+      });
+      res.end();
+    } else {
+      sendJson(res, mapped.httpStatus, {
+        error: mapped.error,
+        errorCode: mapped.errorCode,
+        errorType: mapped.errorType,
+      });
+    }
+  }
+}
+

@@ -9,12 +9,21 @@ export interface Attachment {
   size: number;
   isZip?: boolean;
   isHtml?: boolean;
+  isBook?: boolean;
+  bookId?: string;
+  bookTitle?: string;
   textContent?: string;
   file?: File;
   previewUrl?: string;
   fileUri?: string;
   geminiFileName?: string;
   expiresAt?: string;
+}
+
+export interface BookSummary {
+  id: string;
+  title: string;
+  date: number;
 }
 
 export interface ChatMessage {

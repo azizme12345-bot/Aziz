@@ -570,6 +570,17 @@ export default function App() {
   const [previewAtt, setPreviewAtt] = useState<Attachment | null>(null);
   const [viewingHtmlAtt, setViewingHtmlAtt] = useState<Attachment | null>(null);
   const [isBusy, setIsBusy] = useState(false);
+  const [activeBookId, setActiveBookId] = useState<string | null>(null);
+  const [activeBookTitle, setActiveBookTitle] = useState<string | null>(null);
+  const [savedBooks, setSavedBooks] = useState<Array<{ id: string; title: string; date: number }>>(() => {
+    try {
+      const raw = localStorage.getItem('aziz_books');
+      return raw ? JSON.parse(raw) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [isReadingBook, setIsReadingBook] = useState(false);
   const [messagesLeft, setMessagesLeft] = useState<number>(() => getMessagesLeft());
 
   const [collapsed, setCollapsed] = useState(false);
@@ -2029,9 +2040,19 @@ export default function App() {
     };
 
     const conversationForApi = [...existingMsgs, currentUserMsg];
+    const urlToUse = activeBookId ? '/api/book-chat' : '/api/chat';
+    const bodyToUse = activeBookId
+      ? JSON.stringify({
+          bookId: activeBookId,
+          userPrompt: currentUserMsg.text,
+          model: chatModel,
+          history: existingMsgs.filter((m) => !m.isError).slice(-10).map((m) => ({ role: m.role, text: m.text })),
+        })
+      : buildChatRequestBody(conversationForApi);
+
     await streamSseRequest({
-      url: '/api/chat',
-      body: buildChatRequestBody(conversationForApi),
+      url: urlToUse,
+      body: bodyToUse,
       targetView,
       targetId,
       botId,
@@ -2850,6 +2871,33 @@ export default function App() {
       return;
     }
 
+    const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
+    if (isPdf) {
+      if (file.size > 20 * 1024 * 1024) {
+        toast('کتاب کا سائز 20 MB سے زیادہ نہیں ہونا چاہیے۔');
+        return;
+      }
+      setIsPreparingFiles(true);
+      try {
+        const base64 = await readFileAsBase64(file);
+        const bookAtt: Attachment = {
+          id: uid(),
+          kind: 'document',
+          name: file.name,
+          mimeType: 'application/pdf',
+          data: base64,
+          size: file.size,
+          isBook: true,
+        };
+        setPendingAttachments((prev) => (prev.length === 0 ? [bookAtt] : prev));
+      } catch {
+        toast('یہ فائل نہیں پڑھی جا سکی۔');
+      } finally {
+        setIsPreparingFiles(false);
+      }
+      return;
+    }
+
     if (classified.isHtml) {
       if (file.size > MAX_HTML_BYTES) {
         toast('HTML فائل کا سائز 2 MB سے زیادہ نہیں ہونا چاہیے۔');
@@ -3132,7 +3180,13 @@ export default function App() {
     <div className={`app${collapsed ? ' collapsed' : ''}`} id="app">
       <aside className={`side${mobileOpen ? ' open' : ''}`} id="side">
         <div className="side-head">
-          <div className="brand">AZIZ AI</div>
+          <div className="brand">
+            <img className="brand-logo" src="/logo.png" alt="AZIZ AI" />
+            <span className="brand-type">
+              <span>AZIZ</span>
+              <span className="brand-ai">AI</span>
+            </span>
+          </div>
           <button className="ibtn" id="closeSide" aria-label="Close sidebar" onClick={closeSide}>
             <Icon name="x" />
           </button>
@@ -3183,6 +3237,43 @@ export default function App() {
             Explore AI
           </button>
         </nav>
+
+        {savedBooks.length > 0 && (
+          <div style={{ padding: '8px 12px', borderBottom: '1px solid rgba(255,255,255,0.08)' }}>
+            <div style={{ fontSize: '11px', fontWeight: 600, color: 'var(--text-secondary, #999)', marginBottom: '4px', textAlign: 'right' }}>
+              پڑھی گئی کتابیں (Books)
+            </div>
+            {activeBookId && (
+              <button
+                type="button"
+                className="hist"
+                style={{ fontSize: '12px', opacity: 0.8, marginBottom: '4px', textAlign: 'right', background: 'rgba(255,255,255,0.05)' }}
+                onClick={() => {
+                  setActiveBookId(null);
+                  setActiveBookTitle(null);
+                  toast('عام چیٹ پر واپس آ گئے۔');
+                }}
+              >
+                ✕ عام چیٹ پر واپس جائیں
+              </button>
+            )}
+            {savedBooks.map((b) => (
+              <button
+                key={b.id}
+                className={`hist${activeBookId === b.id ? ' active' : ''}`}
+                style={{ fontSize: '12px', textAlign: 'right' }}
+                title={b.title}
+                onClick={() => {
+                  setActiveBookId(b.id);
+                  setActiveBookTitle(b.title);
+                  toast(`کتاب منتخب: ${b.title}`);
+                }}
+              >
+                📖 {b.title}
+              </button>
+            ))}
+          </div>
+        )}
 
         {homeChats.length > 0 && (
           <div className="hist-search">
@@ -3322,6 +3413,13 @@ export default function App() {
             <section className="thread" id="thread">
               {activeMsgs.length === 0 && (
                 <div className="welcome" id="welcome">
+                  <div className="welcome-brand">
+                    <img className="welcome-logo" src="/logo.png" alt="AZIZ AI" />
+                    <span className="brand-type welcome-logotype">
+                      <span>AZIZ</span>
+                      <span className="brand-ai">AI</span>
+                    </span>
+                  </div>
                   <h1>How can I help you today?</h1>
                   <p>Ask a question, explore an idea, or create something new.</p>
                 </div>
@@ -3784,6 +3882,82 @@ export default function App() {
                             }}
                           >
                             تجزیہ
+                          </button>
+                        </div>
+                      )}
+                      {(att.isBook || att.mimeType === 'application/pdf' || att.name.toLowerCase().endsWith('.pdf')) && (
+                        <div className="att-chip-actions">
+                          <button
+                            type="button"
+                            className="att-chip-act"
+                            dir="rtl"
+                            disabled={isReadingBook || isPreparingFiles}
+                            onClick={async (e) => {
+                              e.stopPropagation();
+                              setIsReadingBook(true);
+                              try {
+                                const res = await fetch('/api/read-book', {
+                                  method: 'POST',
+                                  headers: { 'Content-Type': 'application/json' },
+                                  body: JSON.stringify({
+                                    pdfBase64: att.data,
+                                    fileName: att.name,
+                                    model: chatModel,
+                                  }),
+                                });
+                                const data = await safeReadJson<{
+                                  bookId?: string;
+                                  title?: string;
+                                  summary?: { id: string; title: string; date: number };
+                                  message?: string;
+                                  error?: string;
+                                }>(res);
+                                if (!res.ok || !data?.bookId) {
+                                  toast('یہ کتاب نہیں پڑھی جا سکی۔ دوسری فائل آزمائیں۔');
+                                  return;
+                                }
+                                const newSummary = data.summary || {
+                                  id: data.bookId,
+                                  title: data.title || att.name,
+                                  date: Date.now(),
+                                };
+                                setSavedBooks((prev) => {
+                                  const updated = [newSummary, ...prev.filter((b) => b.id !== newSummary.id)];
+                                  try {
+                                    localStorage.setItem('aziz_books', JSON.stringify(updated));
+                                  } catch {}
+                                  return updated;
+                                });
+                                setActiveBookId(data.bookId);
+                                setActiveBookTitle(newSummary.title);
+                                toast(data.message || 'کتاب پڑھ لی گئی ہے۔ اب آپ اس کے بارے میں پوچھ سکتے ہیں۔');
+
+                                const botMsg: ChatMessage = {
+                                  id: uid(),
+                                  role: 'bot',
+                                  text: data.message || 'کتاب پڑھ لی گئی ہے۔ اب آپ اس کے بارے میں پوچھ سکتے ہیں۔',
+                                  done: true,
+                                };
+                                const targetView: 'home' | 'project' = view === 'project' && activeProject ? 'project' : 'home';
+                                let targetId = targetView === 'project' && activeProject ? activeProject.id : activeHomeId;
+                                if (targetView === 'home' && !targetId) {
+                                  const newChatId = uid();
+                                  targetId = newChatId;
+                                  setActiveHomeId(newChatId);
+                                  setHomeChats((prev) => [{ id: newChatId, title: newSummary.title, msgs: [botMsg], time: Date.now() }, ...prev]);
+                                } else if (targetId) {
+                                  updateActiveMessages(targetView, targetId, (msgs) => [...msgs, botMsg], true, newSummary.title);
+                                }
+                                incrementUsage();
+                                setPendingAttachments([]);
+                              } catch {
+                                toast('یہ کتاب نہیں پڑھی جا سکی۔ دوسری فائل آزمائیں۔');
+                              } finally {
+                                setIsReadingBook(false);
+                              }
+                            }}
+                          >
+                            پڑھیں
                           </button>
                         </div>
                       )}
